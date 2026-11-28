@@ -3306,6 +3306,38 @@ await run('只选一块也能右键（选中不会被清掉）', async () => {
     return '标题 / 内容 / 收起展开 / 普通代码块';
   });
 
+  await run('在展开块之前回车不会生成分割线', async () => {
+    const note = ws.notesOf()[0];
+    const original = note.content;
+    try {
+      f.selectNote(note.id);
+      await wait(220);
+      note.content = '上一段\n\n展开标题';
+      f.pane.renderBlocks();
+      await wait(160);
+      f.pane.convertBlock(1, 'expand');
+      await wait(220);
+      f.pane.focusBlock(0, 'end');
+      const before = document.querySelector('#preview .blk[data-i="0"] .blk-txt');
+      before.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await wait(220);
+      if (f.pane._blocks.some((b) => b.type === 'hr')) fail('回车生成了分割线块');
+      if (!document.querySelector('#preview .blk-expand')) fail('回车把展开块弄丢了');
+      if (f.pane._blocks.length !== 4) fail('回车后块数量不对：' + f.pane._blocks.length);
+      const blank = document.querySelector('#preview .blk-empty');
+      if (blank && blank.getBoundingClientRect().height < 10) {
+        fail('回车生成的空块只有一条线高：' + blank.getBoundingClientRect().height);
+      }
+    } finally {
+      f.pane.show(null);
+      note.content = original;
+      f.selectNote(note.id);
+      f.pane.renderBlocks();
+      await wait(160);
+    }
+    return '上一段回车：没有 hr，展开块保留';
+  });
+
   await run('中线块左右两边都能插入图片', async () => {
     const note = ws.notesOf()[0];
     const original = note.content;
