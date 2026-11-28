@@ -204,6 +204,7 @@ const TASK = /^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$/;
 const QUOTE = /^\s*>\s?(.*)$/;
 const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
 const SPLIT_LINE = /^\s*<!--fyn-split:([^>]+)-->\s*$/;
+const EXPAND_LINE = /^\s*<!--fyn-expand:([^>]+)-->\s*$/;
 const SPLIT_TYPES = ['p', 'h1', 'h2', 'h3', 'bullet', 'num', 'task', 'quote', 'code', 'math', 'table', 'hr'];
 function splitMarker(block) {
   const clean = (s) => {
@@ -227,6 +228,28 @@ function splitMarker(block) {
   }
   return '<!--fyn-split:' + encodeURIComponent(JSON.stringify(payload)) + '-->';
 }
+function blockPayload(b) {
+  const out = { type: b.type || 'p' };
+  if (['code', 'math', 'table'].includes(out.type)) {
+    out.src = String(b.src || '');
+    if (out.type === 'code') out.lang = String(b.lang || '');
+  } else if (out.type !== 'hr') {
+    out.inline = String(b.inline || '');
+    if (b.depth) out.depth = b.depth;
+    if (out.type === 'task') out.done = Boolean(b.done);
+    if (out.type === 'num') out.num = Number(b.num) || 1;
+  }
+  return out;
+}
+
+function expandMarker(block) {
+  return '<!--fyn-expand:' + encodeURIComponent(JSON.stringify({
+    open: block.open !== false,
+    head: blockPayload(block.head || {}),
+    body: blockPayload(block.body || {}),
+  })) + '-->';
+}
+
 function sideToBlock(side) {
   const s = side && typeof side === 'object' ? side : {};
   const type = SPLIT_TYPES.includes(s.type) ? s.type : 'p';
@@ -304,6 +327,21 @@ export function renderBlocks(md, exists = () => true) {
           start, end: i + 1,
           html: '<div class="split-card-preview"><div>' + side(data.left)
             + '</div><i></i><div>' + side(data.right) + '</div></div>',
+        });
+        i += 1;
+        continue;
+      } catch (_e) { /* 坏标记按普通段落处理 */ }
+    }
+
+    const expandMatch = EXPAND_LINE.exec(line);
+    if (expandMatch) {
+      try {
+        const data = JSON.parse(decodeURIComponent(expandMatch[1]));
+        const head = data.head && (data.head.inline || data.head.src) ? String(data.head.inline || data.head.src) : '';
+        out.push({
+          start, end: i + 1,
+          html: '<div class="expand-card"><span class="split-card-kind">展开块</span> '
+            + inline(head, exists) + '</div>',
         });
         i += 1;
         continue;
@@ -470,6 +508,17 @@ export function plainLines(md, limit = 12) {
         continue;
       } catch (_e) { /* 按普通文本 */ }
     }
+    const expandMatch = EXPAND_LINE.exec(raw);
+    if (expandMatch) {
+      try {
+        const data = JSON.parse(decodeURIComponent(expandMatch[1]));
+        const text = data.head && (data.head.inline || data.head.src)
+          ? String(data.head.inline || data.head.src) : '';
+        if (text) out.push(String(text).replace(/\s{2,}/g, ' ').trim());
+        if (out.length >= limit) break;
+        continue;
+      } catch (_e) { /* 按普通文本 */ }
+    }
     let line = raw.trim();
     if (!line || line.startsWith('```')) continue;
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(line)) continue;
@@ -596,6 +645,23 @@ export function parseBlocks(md) {
       } catch (_e) { /* 坏标记按普通段落处理 */ }
     }
 
+    const expandMatch = EXPAND_LINE.exec(line);
+    if (expandMatch) {
+      try {
+        const data = JSON.parse(decodeURIComponent(expandMatch[1]));
+        const head = sideToBlock(data.head);
+        const body = sideToBlock(data.body);
+        const group = { kind: 'expand', open: data.open !== false, head, body };
+        head._expandGroup = group;
+        head._expandPart = 'head';
+        body._expandGroup = group;
+        body._expandPart = 'body';
+        out.push(head, body);
+        i += 1;
+        continue;
+      } catch (_e) { /* 坏标记按普通段落处理 */ }
+    }
+
     if (line.trim().startsWith('$$')) {
       const oneLine = line.trim();
       let body;
@@ -701,6 +767,7 @@ export function blockToLines(block) {
     }
     case 'math': return ['$$', block.src || '', '$$'];
     case 'split': return [splitMarker(block)];
+    case 'expand': return [expandMarker(block)];
     case 'table': return String(block.src || '').split('\n');
     case 'h1': case 'h2': case 'h3': {
       const marks = { h1: '#', h2: '##', h3: '###' }[block.type];

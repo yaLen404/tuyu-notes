@@ -19,6 +19,21 @@ test('中线块：左右内容和格式能往返保存', () => {
   assert.ok(back[0]._splitGroup && back[1]._splitGroup);
 });
 
+test('展开块：标题、内容和收起状态能往返保存', () => {
+  const md = blockToLines({
+    type: 'expand',
+    open: false,
+    head: { type: 'h3', inline: '标题' },
+    body: { type: 'p', inline: '内容' },
+  }).join('\n');
+  const back = parseBlocks(md);
+  assert.equal(back.length, 2);
+  assert.equal(back[0].inline, '标题');
+  assert.equal(back[1].inline, '内容');
+  assert.ok(back[0]._expandGroup);
+  assert.equal(back[0]._expandGroup.open, false);
+});
+
 test('普通段落里手写的 1. 不会被存成有序列表', () => {
   const lines = blockToLines({ type: 'p', inline: '1. 这不是列表' });
   assert.equal(lines[0], '1\\. 这不是列表');

@@ -221,13 +221,16 @@ export class NotePane {
     this._blocks = blocks;
     this.renumber();
     const editable = true;
-    const seenSplit = new Set();
+    const seenGroup = new Set();
     const body = [];
     blocks.forEach((b, i) => {
-      if (b._splitGroup) {
-        if (seenSplit.has(b._splitGroup)) return;
-        seenSplit.add(b._splitGroup);
-        body.push(this.splitGroupHtml(b._splitGroup, i, exists));
+      if (b._splitGroup || b._expandGroup) {
+        const group = b._splitGroup || b._expandGroup;
+        if (seenGroup.has(group)) return;
+        seenGroup.add(group);
+        body.push(b._splitGroup
+          ? this.splitGroupHtml(group, i, exists)
+          : this.expandGroupHtml(group, i, exists));
       } else {
         body.push(this.blockHtml(b, i, editable, exists));
       }
@@ -304,6 +307,46 @@ export class NotePane {
       + '<div class="split-divider" contenteditable="false" title="拖动调整左右宽度，双击恢复 50/50"></div>'
       + `<div class="split-side split-right" data-side="right">${this.blockHtml(right, ri, true, exists)}</div>`
       + '</div></div>';
+  }
+
+  expandGroupHtml(group, firstIndex, exists) {
+    const head = group && group.head;
+    const body = group && group.body;
+    const hi = this._blocks.indexOf(head);
+    const bi = this._blocks.indexOf(body);
+    if (!head || !body || hi < 0 || bi < 0) return '';
+    const open = group.open !== false;
+    return `<div class="blk blk-expand ${open ? 'open' : 'closed'}" data-kind="expand" data-i="${hi}">`
+      + `<button class="expand-toggle" type="button" data-i="${hi}" contenteditable="false"`
+      + ` title="${open ? '收起' : '展开'}">${open ? '▾' : '▸'}</button>`
+      + '<div class="expand-content">'
+      + `<div class="expand-head">${this.blockHtml(head, hi, true, exists)}</div>`
+      + `<div class="expand-body">${this.blockHtml(body, bi, true, exists)}</div>`
+      + '</div></div>';
+  }
+
+  expandGroupMarker(group) {
+    return blockToLines({
+      type: 'expand',
+      open: group.open !== false,
+      head: group.head,
+      body: group.body,
+    });
+  }
+
+  toggleExpand(index) {
+    const block = this._blocks[index];
+    const group = block && block._expandGroup;
+    if (!group) return;
+    group.open = group.open === false;
+    const el = this.blkEl(index) && this.blkEl(index).closest('.blk-expand');
+    if (el) {
+      el.classList.toggle('closed', !group.open);
+      el.classList.toggle('open', group.open);
+      const btn = el.querySelector('.expand-toggle');
+      if (btn) { btn.textContent = group.open ? '▾' : '▸'; btn.title = group.open ? '收起' : '展开'; }
+    }
+    this.writeBack();
   }
 
   splitGroupMarker(group) {
@@ -408,6 +451,17 @@ export class NotePane {
     group.ratio = 0.5;
     wrap.style.setProperty('--split-left', '50%');
     this.writeBack({ forceHistory: true });
+  }
+
+  makeExpandPair(text) {
+    const head = { type: 'p', inline: String(text || '') };
+    const body = { type: 'p', inline: '' };
+    const group = { kind: 'expand', open: true, head, body };
+    head._expandGroup = group;
+    head._expandPart = 'head';
+    body._expandGroup = group;
+    body._expandPart = 'body';
+    return [head, body];
   }
 
   makeSplitPair(text) {
@@ -1158,7 +1212,8 @@ export class NotePane {
 
   blkEl(index) {
     const all = [...this.dom.preview.querySelectorAll(`.blk[data-i="${index}"]`)];
-    return all.find((el) => !el.classList.contains('blk-split')) || all[0] || null;
+    return all.find((el) => !el.classList.contains('blk-split') && !el.classList.contains('blk-expand'))
+      || all[0] || null;
   }
 
   editableEl(index) {
@@ -1555,12 +1610,15 @@ export class NotePane {
     if (!this.note) return;
     this.syncCodeFromDom();
     const chunks = [];
-    const seenSplit = new Set();
+    const seenGroup = new Set();
     for (const b of this._blocks) {
-      if (b._splitGroup) {
-        if (seenSplit.has(b._splitGroup)) continue;
-        seenSplit.add(b._splitGroup);
-        chunks.push(this.splitGroupMarker(b._splitGroup));
+      if (b._splitGroup || b._expandGroup) {
+        const group = b._splitGroup || b._expandGroup;
+        if (seenGroup.has(group)) continue;
+        seenGroup.add(group);
+        chunks.push(b._splitGroup
+          ? this.splitGroupMarker(group)
+          : this.expandGroupMarker(group));
       } else {
         chunks.push(blockToLines(b));
       }
@@ -2108,7 +2166,10 @@ export class NotePane {
     if (!this.note) return;
     const blk = this._blocks[index];
     if (!blk) return;
-    if (blk._splitGroup) {
+    if (blk._expandGroup) {
+      const group = blk._expandGroup;
+      this._blocks = this._blocks.filter((b) => b !== group.head && b !== group.body);
+    } else if (blk._splitGroup) {
       const group = blk._splitGroup;
       const sibling = group.left === blk ? group.right : group.left;
       this._blocks = this._blocks.filter((b) => b !== blk);
@@ -2214,8 +2275,17 @@ export class NotePane {
           this.splitSideData(blk.right).inline || this.splitSideData(blk.right).src].filter(Boolean).join('\n')
         : String(blk.inline || ''));
 
+    if (type === 'expand') {
+      if (blk._splitGroup || blk._expandGroup) return;
+      const pair = this.makeExpandPair(text);
+      this._blocks.splice(index, 1, ...pair);
+      this.writeBack();
+      this.renderBlocks();
+      this.focusBlock(index, 'end');
+      return;
+    }
     if (type === 'split') {
-      if (blk._splitGroup) return;
+      if (blk._splitGroup || blk._expandGroup) return;
       const pair = this.makeSplitPair(text);
       this._blocks.splice(index, 1, ...pair);
       this.writeBack();
@@ -2320,6 +2390,12 @@ export class NotePane {
       const own = plainTarget.closest('.blk');
       if (own) { this._focus = Number(own.dataset.i); this._lastEdit = this._focus; }
       if (this._sel && this._sel.size) { this._sel.clear(); this.repaintSelection(); }
+      return;
+    }
+    const expandToggle = e.target.closest && e.target.closest('.expand-toggle');
+    if (expandToggle) {
+      e.preventDefault();
+      this.toggleExpand(Number(expandToggle.dataset.i));
       return;
     }
     // Shift / Ctrl + 点击：块级多选（不进编辑）
@@ -2476,7 +2552,7 @@ export class NotePane {
 
   repaintSelection() {
     for (const el of this.dom.preview.querySelectorAll('.blk')) {
-      if (el.classList.contains('blk-split')) continue;
+      if (el.classList.contains('blk-split') || el.classList.contains('blk-expand')) continue;
       el.classList.toggle('sel', this._sel.has(Number(el.dataset.i)));
     }
   }
@@ -2627,7 +2703,15 @@ export class NotePane {
     const promote = new Set();
     for (const i of picked) {
       const b = this._blocks[i];
-      if (!b || !b._splitGroup) continue;
+      if (!b) continue;
+      if (b._expandGroup) {
+        const hi = this._blocks.indexOf(b._expandGroup.head);
+        const bi = this._blocks.indexOf(b._expandGroup.body);
+        if (hi >= 0) remove.add(hi);
+        if (bi >= 0) remove.add(bi);
+        continue;
+      }
+      if (!b._splitGroup) continue;
       const group = b._splitGroup;
       const li = this._blocks.indexOf(group.left);
       const ri = this._blocks.indexOf(group.right);
@@ -3052,10 +3136,11 @@ export class NotePane {
     const items = [
       ['p', '正文'], ['h1', '标题 1'], ['h2', '标题 2'], ['h3', '标题 3'],
       ['bullet', '无序列表'], ['num', '有序列表'], ['task', '待办'],
-      ['quote', '引用'], ['code', '代码块'], ['math', '公式'], ['table', '表格'], ['split', '中线块'], ['hr', '分割线'],
+      ['quote', '引用'], ['code', '代码块'], ['math', '公式'], ['table', '表格'], ['split', '中线块'], ['expand', '展开块'], ['hr', '分割线'],
     ];
     const targetBlock = !Array.isArray(target) ? this._blocks[target] : null;
-    const visible = items.filter(([t]) => !(t === 'split' && targetBlock && targetBlock._splitGroup));
+    const nestedGroup = Boolean(targetBlock && (targetBlock._splitGroup || targetBlock._expandGroup));
+    const visible = items.filter(([t]) => !(nestedGroup && (t === 'split' || t === 'expand')));
     const sub = document.createElement('div');
     sub.className = 'blk-menu slash sub';
     if (Array.isArray(target) && target.length > 1) sub.dataset.batch = '1';
@@ -3112,8 +3197,28 @@ export class NotePane {
       return;
     }
 
+    if (type === 'expand') {
+      const picked = new Set(idxs.filter((i) => {
+        const b = this._blocks[i];
+        return b && !b._splitGroup && !b._expandGroup;
+      }));
+      if (!picked.size) return;
+      const next = [];
+      this._blocks.forEach((b, i) => {
+        if (picked.has(i)) next.push(...this.makeExpandPair(textOf(b)));
+        else next.push(b);
+      });
+      this._blocks = next;
+      this.writeBack();
+      this.renderBlocks();
+      this._lastEdit = idxs[0];
+      return;
+    }
     if (type === 'split') {
-      const picked = new Set(idxs.filter((i) => !this._blocks[i] || !this._blocks[i]._splitGroup));
+      const picked = new Set(idxs.filter((i) => {
+        const b = this._blocks[i];
+        return b && !b._splitGroup && !b._expandGroup;
+      }));
       if (!picked.size) return;
       const next = [];
       this._blocks.forEach((b, i) => {
@@ -3388,6 +3493,7 @@ export class NotePane {
     const index = Number(txt.closest('.blk').dataset.i);
     const splitChild = Boolean(txt.closest('.split-side')
       && this._blocks[index] && this._blocks[index]._splitGroup);
+    const groupChild = splitChild || Boolean(this._blocks[index] && this._blocks[index]._expandGroup);
     // Ctrl+1/2/3：当前块（或选中的多块）直接变成对应级别的标题
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && ['1', '2', '3'].includes(e.key)) {
       e.preventDefault();
@@ -3445,7 +3551,7 @@ export class NotePane {
     }
     // 回车 = 拆块；中线块的一侧只有一个块，回车改成块内软换行
     if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
-      if (splitChild) {
+      if (groupChild) {
         e.preventDefault();
         this.insertSoftBreak(txt, index);
         return;
@@ -3463,7 +3569,7 @@ export class NotePane {
       e.preventDefault();
       return;
     }
-    if (splitChild && e.key === 'Delete' && !e.shiftKey && !e.ctrlKey && !e.metaKey
+    if (groupChild && e.key === 'Delete' && !e.shiftKey && !e.ctrlKey && !e.metaKey
       && this.caretAtBlockEnd(txt)) {
       e.preventDefault();
       if (this._blocks[index + 1]) this.focusBlock(index + 1, 'start');
@@ -3481,7 +3587,7 @@ export class NotePane {
     }
     if (e.key === 'Backspace' && this.caretAtBlockStart(txt)) {
       e.preventDefault();
-      if (splitChild) {
+      if (groupChild) {
         if (this._blocks[index - 1]) this.focusBlock(index - 1, 'end');
         return;
       }
@@ -4081,7 +4187,8 @@ export class NotePane {
     const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
     if (!text) return;
     const index = Number(txt.closest('.blk').dataset.i);
-    if (txt.closest('.split-side') && this._blocks[index] && this._blocks[index]._splitGroup) {
+    if ((txt.closest('.split-side') && this._blocks[index] && this._blocks[index]._splitGroup)
+      || (this._blocks[index] && this._blocks[index]._expandGroup)) {
       this.insertIntoEditable(text);
       return;
     }
@@ -4250,7 +4357,7 @@ export class NotePane {
     const items = [
       ['p', '正文'], ['h1', '标题 1'], ['h2', '标题 2'], ['h3', '标题 3'],
       ['bullet', '无序列表'], ['num', '有序列表'], ['task', '待办'],
-      ['quote', '引用'], ['code', '代码块'], ['math', '公式'], ['table', '表格'], ['split', '中线块'], ['hr', '分割线'],
+      ['quote', '引用'], ['code', '代码块'], ['math', '公式'], ['table', '表格'], ['split', '中线块'], ['expand', '展开块'], ['hr', '分割线'],
     ];
     const menu = document.createElement('div');
     menu.className = 'blk-menu slash';

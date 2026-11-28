@@ -3252,6 +3252,60 @@ await run('只选一块也能右键（选中不会被清掉）', async () => {
     return '回车软换行 / 块首退格 / 块尾 Delete / 删一侧';
   });
 
+  await run('展开块：标题、内容、收起状态和普通块正文', async () => {
+    const note = ws.notesOf()[0];
+    const original = note.content;
+    try {
+      f.selectNote(note.id);
+      await wait(220);
+      note.content = '标题';
+      f.pane.renderBlocks();
+      await wait(150);
+      f.pane.convertBlock(0, 'expand');
+      await wait(220);
+      if (!document.querySelector('#preview .blk-expand')) fail('没有生成展开块');
+      if (f.pane._blocks.length !== 2) fail('展开块不是标题 + 内容两个普通块');
+      f.pane._blocks[1].inline = '内容正文';
+      f.pane.writeBack();
+      f.pane.renderBlocks();
+      await wait(200);
+      const head = document.querySelector('#preview .expand-head .blk-txt');
+      const body = document.querySelector('#preview .expand-body .blk-txt');
+      if (!head || head.textContent !== '标题') fail('展开块标题没有渲染');
+      if (!body || body.textContent !== '内容正文') fail('展开块内容没有渲染');
+      const toggle = document.querySelector('#preview .expand-toggle');
+      if (!toggle) fail('没有展开/收起按钮');
+      toggle.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      await wait(180);
+      if (!document.querySelector('#preview .blk-expand.closed')) fail('点击后没有收起');
+      if (getComputedStyle(document.querySelector('#preview .expand-body')).display !== 'none') {
+        fail('收起后内容仍然显示');
+      }
+      f.pane.renderBlocks();
+      await wait(180);
+      if (!document.querySelector('#preview .blk-expand.closed')) fail('收起状态没有保存');
+      document.querySelector('#preview .expand-toggle').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await wait(180);
+      if (document.querySelector('#preview .blk-expand.closed')) fail('再次点击没有展开');
+
+      f.pane.convertBlock(1, 'code');
+      await wait(220);
+      if (!document.querySelector('#preview .expand-body .blk-code')) fail('展开内容没有变成普通代码块');
+      const code = document.querySelector('#preview .expand-body .code-input');
+      code.value = 'const expanded = true;';
+      code.dispatchEvent(new Event('input', { bubbles: true }));
+      await wait(160);
+      if (!f.pane._blocks[1].src.includes('const expanded')) fail('展开内容代码没有写回');
+    } finally {
+      f.pane.show(null);
+      note.content = original;
+      f.selectNote(note.id);
+      f.pane.renderBlocks();
+      await wait(160);
+    }
+    return '标题 / 内容 / 收起展开 / 普通代码块';
+  });
+
   await run('中线块左右两边都能插入图片', async () => {
     const note = ws.notesOf()[0];
     const original = note.content;

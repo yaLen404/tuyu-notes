@@ -412,6 +412,19 @@ input, textarea { font: inherit; color: inherit; background: none; border: 0; ou
 .blk-table .note-table th:focus-within { background: rgba(139, 92, 246, .08); }
 .blk-table .latin { letter-spacing: 0; }
 
+/* 展开块：标题常显，内容可收起 */
+.blk-expand { display: flex; align-items: flex-start; gap: 4px; margin: 3px 0 8px; }
+.expand-toggle {
+  flex: 0 0 22px; width: 22px; height: 24px; padding: 0;
+  border: 0; border-radius: 4px; background: transparent; color: var(--muted);
+  font-size: 15px; line-height: 24px; cursor: pointer;
+}
+.expand-toggle:hover { background: var(--hover); color: var(--text); }
+.expand-content { flex: 1 1 auto; min-width: 0; }
+.expand-head > .blk, .expand-body > .blk { width: 100%; margin: 0; padding: 0; }
+.expand-body { margin-top: 2px; padding-left: 8px; border-left: 1px solid var(--line); }
+.blk-expand.closed .expand-body { display: none; }
+
 /* 中线块：左右两个独立的小块，中间一条竖线 */
 .blk-split { margin: 4px 0 10px; }
 .split-wrap {
@@ -963,3 +976,26 @@ html, body, #app, #canvas, #preview, .canvas, .preview, .pane {
 .card.jump .card-inner { display: flex; align-items: center; justify-content: center; border-radius: 999px; background: var(--head); }
 .card.jump .jump-pill { color: var(--text); font-size: 13px; font-weight: 600; padding: 0 12px; white-space: nowrap; }
 .card.jump:hover .jump-pill { color: var(--accent); }
+
+/* 画框层：在卡片下面，不遮挡任何卡片 */
+.frames { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+.frame {
+  position: absolute; pointer-events: auto;
+  border: 1px solid #5a5a5a; border-radius: 8px;
+  box-sizing: border-box;
+}
+.frame.selected { box-shadow: 0 0 0 1px var(--accent); }
+.frame-handle {
+  position: absolute; right: -4px; bottom: -4px;
+  width: calc(9px / var(--z)); height: calc(9px / var(--z));
+  background: #e8e8e8; border: 1px solid var(--bg); border-radius: 2px;
+  cursor: nwse-resize; opacity: 0;
+}
+.frame.selected .frame-handle { opacity: 1; }
+
+/* 剪切时：卡片先变半透明，再消失 */
+.card.cutting {
+  opacity: .25 !important;
+  transition: opacity .18s ease;
+  pointer-events: none;
+}
