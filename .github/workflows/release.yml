@@ -1,0 +1,185 @@
+# 发布配置放在 main，源码取自最新正式版对应的 release-X.Y.Z 分支。
+# Actions 手动运行时默认只打包。也可以把更新说明提交到 main 的 .github/release.md，
+# 首行写 "# X.Y.Z"，提交标题写 "release: X.Y.Z"。版本号必须是下一个补丁版本。
+name: Windows release
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '发布正式版（不勾选只试打包）'
+        type: boolean
+        default: false
+      notes:
+        description: '本次更新说明（正式发布时填写）'
+        type: string
+  push:
+    branches: [main]
+    paths: [.github/workflows/release.yml, .github/release.md]
+
+permissions:
+  contents: read
+concurrency:
+  group: tuyu-windows-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      source: ${{ steps.plan.outputs.source }}
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - name: Select latest release branch and validate request
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+          PUBLISH: ${{ inputs.publish }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          tag=$(gh api "$api/releases/latest" --jq .tag_name | tr -d '\r')
+          [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]
+          next="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3]+1))"
+          sha=$(gh api "$api/git/ref/heads/release-${tag#v}" --jq .object.sha | tr -d '\r')
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          publish=false
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PUBLISH" == true ]]; then
+            publish=true
+            printf '%s\n' "$NOTES" > notes.md
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$MESSAGE" == "release: "* ]]; then
+            [[ "$MESSAGE" == "release: $next" ]] || { echo "Expected release: $next"; exit 1; }
+            gh api "$api/contents/.github/release.md?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > notes.md
+            [[ "$(head -1 notes.md | tr -d '\r')" == "# $next" ]]
+            sed -i '1d' notes.md
+            publish=true
+          else
+            echo "Preview build" > notes.md
+          fi
+          grep -q '[^[:space:]]' notes.md
+          printf 'source=%s\nversion=%s\npublish=%s\n' "$sha" "$next" "$publish" >> "$GITHUB_OUTPUT"
+          echo "Source $sha · version $next · publish $publish" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: app
+          ref: ${{ steps.plan.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Update version, test and package Windows x64
+        working-directory: app
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          old=$(node -p 'require("./package.json").version' | tr -d '\r')
+          npm version patch --no-git-tag-version --ignore-scripts
+          [[ "$(node -p 'require("./package.json").version' | tr -d '\r')" == "$VERSION" ]]
+          OLD="$old" node <<'NODE'
+          const fs = require('node:fs')
+          const { OLD, VERSION } = process.env
+          for (const [file, prefixes] of [
+            ['src/js/app.js', ['Tuyu Notes ']],
+            ['README.md', ['TuyuNotes-Setup-', 'release-']]
+          ]) {
+            let data = fs.readFileSync(file, 'utf8')
+            for (const prefix of prefixes) {
+              if (!data.includes(prefix + OLD)) throw Error('Check version in ' + file)
+              data = data.replaceAll(prefix + OLD, prefix + VERSION)
+            }
+            fs.writeFileSync(file, data)
+          }
+          NODE
+          { head -1 CHANGELOG.md; echo; echo "## $VERSION — $(TZ=UTC-8 date +%F)"; echo; cat ../notes.md; echo; tail -n +2 CHANGELOG.md; } > changes.tmp
+          mv changes.tmp CHANGELOG.md
+          node --input-type=module --check < src/js/app.js
+          npm ci --no-audit --no-fund
+          node node_modules/electron/install.js
+          npm test
+          npm run uitest
+          npm run dist -- --publish never
+          mkdir -p ../out/src/js
+          cp src/js/app.js ../out/src/js/
+          cp "dist/TuyuNotes-Setup-$VERSION.exe" package.json package-lock.json CHANGELOG.md README.md ../notes.md ../out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-x64
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      SOURCE: ${{ needs.build.outputs.source }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-x64
+          path: out
+      - name: Commit release, tag and publish verified installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          exe="TuyuNotes-Setup-$VERSION.exe"
+          test -s "out/$exe"
+          hash=$(sha256sum "out/$exe" | cut -d' ' -f1)
+          printf '\n\nWindows x64 · SHA-256 `%s`\n' "$hash" >> out/notes.md
+          files=(package.json package-lock.json CHANGELOG.md README.md src/js/app.js)
+          for f in "${files[@]}"; do
+            sed 's/\r$//' "out/$f" > "$f"
+          done
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "${files[@]}"
+          git commit -m "release: $VERSION"
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release-${previous#v}" --jq .object.sha)
+          [[ "$current" == "$SOURCE" ]] || { echo "Source has changed. Rebuild first."; exit 1; }
+          # A retry may find the same commit already pushed. Never move an existing tag.
+          if [[ -n "$(git ls-remote origin "refs/tags/$tag")" ]]; then
+            git fetch origin "refs/tags/$tag:refs/tags/$tag"
+            [[ "$(git rev-parse "$tag^")" == "$SOURCE" ]]
+            git diff --exit-code "$tag" HEAD
+          else
+            git tag "$tag"
+            git push --atomic origin "HEAD:refs/heads/release-$VERSION" "refs/tags/$tag"
+          fi
+          marker="<!-- tuyu-run:$GITHUB_RUN_ID -->"
+          printf '\n%s\n' "$marker" >> out/notes.md
+          if gh release view "$tag" --json isDraft --jq .isDraft > draft.txt; then
+            grep -qx true draft.txt
+            [[ "$(gh release view "$tag" --json name --jq .name)" == "Tuyu Notes $tag" ]]
+            gh release view "$tag" --json body --jq .body | grep -Fx "$marker" > /dev/null
+            gh release edit "$tag" --notes-file out/notes.md
+            gh release upload "$tag" "out/$exe" --clobber
+          else
+            gh release create "$tag" --draft --verify-tag --title "Tuyu Notes $tag" --notes-file out/notes.md "out/$exe"
+          fi
+          url=$(gh release view "$tag" --json apiUrl --jq .apiUrl)
+          digest=$(gh api "$url" --jq '.assets | if length == 1 then .[0].digest else "" end')
+          [[ "$digest" == "sha256:$hash" ]]
+          gh release edit "$tag" --draft=false
+          gh release view "$tag" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
