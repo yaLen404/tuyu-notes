@@ -1,125 +1,155 @@
 ﻿<#
-  生成应用图标 assets\foryounotes.ico（多种尺寸打包的 ICO），
-  并在桌面创建“For You Notes”快捷方式，指向 开启笔记.cmd。
+  创建「图屿笔记」的桌面 / 开始菜单快捷方式（可固定到任务栏）。
+
+  为什么不能直接用 开启笔记.cmd 的快捷方式固定：
+  · Windows 只允许把 .exe（或指向 .exe 的快捷方式）固定到任务栏，.cmd / .bat 不行；
+  · 开发运行时任务栏上那个按钮属于 node_modules 里的 electron.exe，
+    直接固定它会记住一个没有项目路径的 electron.exe，下次打开是空白窗口；
+  · 应用自己声明了 AppUserModelID（com.yalen.tuyunotes），Windows 需要
+    开始菜单里有同 ID 的快捷方式才认这个应用，才给「固定到任务栏」。
+
+  所以这里建一个指向 electron.exe、带项目路径、图标和 AppUserModelID 的快捷方式。
+  建好后：右键桌面 / 开始菜单里的「图屿笔记」→ 固定到任务栏；
+  或者在软件运行时右键任务栏按钮 → 固定到任务栏。
 
   用法：
     powershell -ExecutionPolicy Bypass -File launcher\Make-Shortcut.ps1
-    powershell -ExecutionPolicy Bypass -File launcher\Make-Shortcut.ps1 -IconOnly
+    powershell -ExecutionPolicy Bypass -File launcher\Make-Shortcut.ps1 -StartMenuOnly
 #>
 [CmdletBinding()]
 param(
-  [switch]$IconOnly,
-  [string]$ShortcutName = 'For You Notes'
+  [switch]$StartMenuOnly,
+  [switch]$NoStartMenu,
+  [string]$ShortcutName = '图屿笔记',
+  # 默认用应用自己的图标（assets\tuyu.ico，窗口 / 任务栏 / 安装包都用它）
+  [string]$IconPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Drawing
 
-$script:AppDir = Split-Path -Parent $PSScriptRoot
-$assetDir = Join-Path $script:AppDir 'assets'
-if (-not (Test-Path -LiteralPath $assetDir)) { New-Item -ItemType Directory -Path $assetDir -Force | Out-Null }
-$icoPath = Join-Path $assetDir 'foryounotes.ico'
+$appDir = Split-Path -Parent $PSScriptRoot
+$electron = Join-Path $appDir 'node_modules\electron\dist\electron.exe'
+$appIcon = Join-Path $appDir 'assets\tuyu.ico'
+$icon = if ($IconPath -and (Test-Path -LiteralPath $IconPath)) { (Resolve-Path -LiteralPath $IconPath).Path }
+        elseif (Test-Path -LiteralPath $appIcon) { $appIcon }
+        else { $electron }
+$appPath = Join-Path $appDir '.'
 
-function New-IconBitmap([int]$size) {
-  $bmp = New-Object System.Drawing.Bitmap $size, $size, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-  $g = [System.Drawing.Graphics]::FromImage($bmp)
-  $g.SmoothingMode = 'AntiAlias'
-  $g.Clear([System.Drawing.Color]::Transparent)
+if (-not (Test-Path -LiteralPath $electron)) {
+  throw "找不到 Electron：$electron（先在项目里 npm install）"
+}
+if (-not (Test-Path -LiteralPath $appDir)) { throw "找不到项目目录：$appDir" }
 
-  $s = $size / 256.0
-  $pad = [Math]::Max(1, [int](9 * $s))
-  $rect = New-Object System.Drawing.Rectangle $pad, $pad, ($size - 2 * $pad), ($size - 2 * $pad)
-  $r = [int](56 * $s)
-  $d = $r * 2
-  $path = New-Object System.Drawing.Drawing2D.GraphicsPath
-  $path.AddArc($rect.X, $rect.Y, $d, $d, 180, 90)
-  $path.AddArc($rect.Right - $d, $rect.Y, $d, $d, 270, 90)
-  $path.AddArc($rect.Right - $d, $rect.Bottom - $d, $d, $d, 0, 90)
-  $path.AddArc($rect.X, $rect.Bottom - $d, $d, $d, 90, 90)
-  $path.CloseFigure()
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
 
-  $brush = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
-    $rect,
-    [System.Drawing.Color]::FromArgb(255, 110, 168, 254),
-    [System.Drawing.Color]::FromArgb(255, 139, 124, 246),
-    45.0)
-  $g.FillPath($brush, $path)
-  $brush.Dispose()
+namespace TuyuShell
+{
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    public struct PropertyKey
+    {
+        public Guid formatId;
+        public uint propertyId;
+    }
 
-  $dot = [Math]::Max(1.6, $size * 0.10)
-  $nodes = @(
-    @{ x = $size * 0.50; y = $size * 0.33 },
-    @{ x = $size * 0.31; y = $size * 0.69 },
-    @{ x = $size * 0.71; y = $size * 0.67 }
-  )
-  $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(130, 255, 255, 255)), ([Math]::Max(1, $size * 0.026))
-  $g.DrawLine($pen, [single]$nodes[0].x, [single]$nodes[0].y, [single]$nodes[1].x, [single]$nodes[1].y)
-  $g.DrawLine($pen, [single]$nodes[0].x, [single]$nodes[0].y, [single]$nodes[2].x, [single]$nodes[2].y)
-  $g.DrawLine($pen, [single]$nodes[1].x, [single]$nodes[1].y, [single]$nodes[2].x, [single]$nodes[2].y)
-  $pen.Dispose()
+    [StructLayout(LayoutKind.Explicit)]
+    public struct PropVariant
+    {
+        [FieldOffset(0)] public ushort valueType;
+        [FieldOffset(8)] public IntPtr pointerValue;
+    }
 
-  $white = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(246, 255, 255, 255))
-  foreach ($n in $nodes) {
-    $g.FillEllipse($white, [single]($n.x - $dot), [single]($n.y - $dot), [single]($dot * 2), [single]($dot * 2))
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out uint propertyCount);
+        [PreserveSig] int GetAt(uint propertyIndex, out PropertyKey key);
+        [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant value);
+        [PreserveSig] int SetValue(ref PropertyKey key, ref PropVariant value);
+        [PreserveSig] int Commit();
+    }
+
+    public static class ShortcutProps
+    {
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+        private static extern int SHGetPropertyStoreFromParsingName(
+            [MarshalAs(UnmanagedType.LPWStr)] string path,
+            IntPtr bindingContext,
+            uint flags,
+            ref Guid riid,
+            out IPropertyStore propertyStore);
+
+        private static readonly Guid IID_IPropertyStore = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+        private static readonly Guid PKEY_AppUserModel_ID = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+        private const uint GPS_READWRITE = 2;
+        private const ushort VT_LPWSTR = 31;
+
+        public static bool SetAppUserModelId(string shortcutPath, string aumid)
+        {
+            IPropertyStore store;
+            Guid iid = IID_IPropertyStore;
+            int hr = SHGetPropertyStoreFromParsingName(shortcutPath, IntPtr.Zero, GPS_READWRITE, ref iid, out store);
+            if (hr != 0 || store == null) return false;
+
+            PropertyKey key = new PropertyKey();
+            key.formatId = PKEY_AppUserModel_ID;
+            key.propertyId = 5;
+
+            PropVariant value = new PropVariant();
+            value.valueType = VT_LPWSTR;
+            value.pointerValue = Marshal.StringToCoTaskMemUni(aumid);
+            try
+            {
+                hr = store.SetValue(ref key, ref value);
+                if (hr != 0) return false;
+                return store.Commit() == 0;
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(value.pointerValue);
+                Marshal.ReleaseComObject(store);
+            }
+        }
+    }
+}
+'@
+
+function New-AppShortcut([string]$path) {
+  $shell = New-Object -ComObject WScript.Shell
+  try {
+    $sc = $shell.CreateShortcut($path)
+    $sc.TargetPath = $electron
+    $sc.Arguments = '"' + $appPath + '"'
+    $sc.WorkingDirectory = $appDir
+    $sc.IconLocation = "$icon,0"
+    $sc.Description = '图屿笔记 Tuyu Notes · 本地双栏知识图谱笔记'
+    $sc.WindowStyle = 1
+    $sc.Save()
+  } finally {
+    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
   }
-  $white.Dispose()
-  $g.Dispose()
-  return $bmp
+  $ok = [TuyuShell.ShortcutProps]::SetAppUserModelId($path, 'com.yalen.tuyunotes')
+  Write-Host ("快捷方式: {0}  (AppUserModelID: {1})" -f $path, $(if ($ok) { 'com.yalen.tuyunotes' } else { '设置失败（不影响启动，但任务栏可能分成两个图标）' }))
 }
 
-function Write-Ico([string]$path, [int[]]$sizes) {
-  $blobs = @()
-  foreach ($size in $sizes) {
-    $bmp = New-IconBitmap $size
-    $ms = New-Object System.IO.MemoryStream
-    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-    $blobs += , @{ Size = $size; Bytes = $ms.ToArray() }
-    $ms.Dispose(); $bmp.Dispose()
-  }
-  $fs = [System.IO.File]::Create($path)
-  $bw = New-Object System.IO.BinaryWriter($fs)
-  $bw.Write([UInt16]0)
-  $bw.Write([UInt16]1)
-  $bw.Write([UInt16]$blobs.Count)
-  $offset = 6 + 16 * $blobs.Count
-  foreach ($b in $blobs) {
-    $dim = if ($b.Size -ge 256) { 0 } else { $b.Size }
-    $bw.Write([byte]$dim)
-    $bw.Write([byte]$dim)
-    $bw.Write([byte]0)
-    $bw.Write([byte]0)
-    $bw.Write([UInt16]1)
-    $bw.Write([UInt16]32)
-    $bw.Write([UInt32]$b.Bytes.Length)
-    $bw.Write([UInt32]$offset)
-    $offset += $b.Bytes.Length
-  }
-  foreach ($b in $blobs) { $bw.Write($b.Bytes) }
-  $bw.Flush(); $bw.Dispose(); $fs.Dispose()
+$made = @()
+if (-not $StartMenuOnly) {
+  $desktop = [Environment]::GetFolderPath('Desktop')
+  $lnk = Join-Path $desktop ($ShortcutName + '.lnk')
+  if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force }
+  New-AppShortcut $lnk
+  $made += $lnk
+}
+if (-not $NoStartMenu) {
+  $programs = [Environment]::GetFolderPath('Programs')
+  $lnk = Join-Path $programs ($ShortcutName + '.lnk')
+  if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force }
+  New-AppShortcut $lnk
+  $made += $lnk
 }
 
-Write-Host "生成图标: $icoPath"
-Write-Ico -path $icoPath -sizes @(16, 24, 32, 48, 64, 128, 256)
-Write-Host ("图标大小: {0} KB" -f [math]::Round((Get-Item -LiteralPath $icoPath).Length / 1KB, 1))
-
-if ($IconOnly) { exit 0 }
-
-$desktop = [Environment]::GetFolderPath('Desktop')
-$target = Join-Path $script:AppDir '开启笔记.cmd'
-if (-not (Test-Path -LiteralPath $target)) { throw "找不到启动文件: $target" }
-
-$lnk = Join-Path $desktop ($ShortcutName + '.lnk')
-if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force }
-
-$shell = New-Object -ComObject WScript.Shell
-$sc = $shell.CreateShortcut($lnk)
-$sc.TargetPath = $target
-$sc.WorkingDirectory = $script:AppDir
-$sc.IconLocation = "$icoPath,0"
-$sc.Description = 'For You Notes · 本地笔记（左栏知识体系图 / 右栏笔记内容）'
-$sc.WindowStyle = 7
-$sc.Save()
-[void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
-
-Write-Host "桌面快捷方式: $lnk"
-Write-Host "完成。双击桌面图标即可打开笔记。"
+Write-Host ''
+Write-Host '完成。固定到任务栏：'
+Write-Host '  · 右键上面这些快捷方式 → 「固定到任务栏」；或'
+Write-Host '  · 先打开软件，再右键任务栏上的图标 → 「固定到任务栏」。'

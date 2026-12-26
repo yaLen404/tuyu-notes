@@ -54,7 +54,8 @@
             <g id="edgeLayer"></g>
             <g id="edgeHitLayer"></g>
           </svg>
-          <div class="cards" id="cards"></div>
+          <div class="frames" id="frames"></div>
+        <div class="cards" id="cards"></div>
         </div>
 
         <div class="canvas-empty" id="canvasEmpty" hidden>
@@ -118,6 +119,9 @@
           <button class="pill-btn" id="btnTidy" title="整理布局（可撤销）">⌗</button>
           <button class="pill-btn" id="btnUndo" title="撤销 Ctrl+Z">↺</button>
           <button class="pill-btn" id="btnRedo" title="重做 Ctrl+Y">↻</button>
+          <button class="pill-btn active" id="btnToolMode" title="左键：拖动画布（点击切到选取）">
+            <svg viewBox="0 0 14 14" aria-hidden="true"><path d="M4 2.5 L11 7 L7.6 7.6 L9.2 11 L7.6 11.8 L6 8.4 L4 10 Z"/></svg>
+          </button>
           <button class="pill-btn" id="focusBtn" title="只看相连">
             <svg viewBox="0 0 14 14" aria-hidden="true"><path d="M2 3.5h10M2 7h10M2 10.5h10"/></svg>
           </button>

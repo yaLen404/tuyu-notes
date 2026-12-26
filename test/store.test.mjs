@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { blockToLines, parseBlocks } from '../src/js/markdown.js';
 import storeModule from '../main/store.js';
 
 const { Store, normalizeState } = storeModule;
@@ -33,6 +34,26 @@ test('存盘 / 读盘往返', () => {
   assert.deepEqual(Object.keys(again.notes).sort(), ['n1', 'n2']);
   assert.equal(again.notes.n2.links[0].shape, 'line');
   assert.equal(again.notes.n2.links[0].arrow, 'none');
+});
+
+test('手写笔迹写入后，重新打开笔记库仍可继续编辑', () => {
+  const dir = tmpDir();
+  const { state, notes } = sample();
+  const stroke = { color: 2, width: 4, points: [13, 37, 203, 45, 92, 40] };
+  notes.n1.content += '\n\n' + blockToLines({ type: 'handwriting', strokes: [stroke] })[0];
+  new Store(dir).saveAll(state, notes);
+  const reopened = new Store(dir);
+  const note = reopened.load().notes.n1;
+  const blocks = parseBlocks(note.content);
+  assert.deepEqual(blocks[1].strokes, [stroke]);
+  blocks[1].height = 750;
+  blocks[1].strokes.push({ color: 1, width: 2, points: [80, 590, 120, 640], pressures: [230, 780] });
+  note.content = blocks.map(b => blockToLines(b).join('\n')).join('\n\n');
+  reopened.saveNote(note);
+  const saved = parseBlocks(new Store(dir).load().notes.n1.content);
+  assert.equal(saved[0].inline, '见 [[乙]]');
+  assert.equal(saved[1].height, 750);
+  assert.deepEqual(saved[1].strokes, blocks[1].strokes);
 });
 
 test('写入不留临时文件', () => {

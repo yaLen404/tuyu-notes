@@ -3,7 +3,7 @@
 import { Workspace } from './workspace.js';
 import { Canvas } from './canvas.js';
 import { NotePane } from './note.js';
-import { escapeHtml } from './markdown.js';
+import { escapeHtml, mapWikiLinks } from './markdown.js';
 import * as geometry from './geometry.js';
 
 const $ = (id) => document.getElementById(id);
@@ -15,7 +15,7 @@ const dom = {
   body: $('body'), leftPane: $('leftPane'), rightPane: $('rightPane'), splitter: $('splitter'),
   graphBtn: $('graphBtn'), graphName: $('graphName'),
   searchInput: $('searchInput'), focusBtn: $('focusBtn'),
-  canvas: $('canvas'), world: $('world'), cards: $('cards'), edges: $('edges'),
+  canvas: $('canvas'), world: $('world'), cards: $('cards'), frames: $('frames'), edges: $('edges'),
   edgeLayer: $('edgeLayer'), edgeHitLayer: $('edgeHitLayer'), canvasEmpty: $('canvasEmpty'),
   nodeToolbar: $('nodeToolbar'), swatches: $('swatches'),
   toolClear: $('toolClear'), toolEdit: $('toolEdit'), toolFold: $('toolFold'),
@@ -25,7 +25,7 @@ const dom = {
   linkArrowSolid: $('linkArrowSolid'), linkArrowHollow: $('linkArrowHollow'), linkArrowNone: $('linkArrowNone'),
   linkSizeDown: $('linkSizeDown'), linkSizeVal: $('linkSizeVal'), linkSizeUp: $('linkSizeUp'),
   linkRepin: $('linkRepin'), linkRemove: $('linkRemove'),
-  btnTidy: $('btnTidy'), btnUndo: $('btnUndo'), btnRedo: $('btnRedo'),
+  btnTidy: $('btnTidy'), btnUndo: $('btnUndo'), btnRedo: $('btnRedo'), btnToolMode: $('btnToolMode'),
   btnZoomOut: $('btnZoomOut'), btnZoomReset: $('btnZoomReset'), btnZoomIn: $('btnZoomIn'), btnFit: $('btnFit'),
   noteTitle: $('noteTitle'), noteAccent: $('noteAccent'),
   editor: $('editor'), preview: $('preview'), emptyHint: $('emptyHint'),
@@ -55,7 +55,7 @@ async function boot() {
   ws.onDirty = () => scheduleSave();
 
   canvas = new Canvas({
-    canvas: dom.canvas, world: dom.world, cards: dom.cards,
+    canvas: dom.canvas, world: dom.world, cards: dom.cards, frames: dom.frames,
     edgeLayer: dom.edgeLayer, edgeHitLayer: dom.edgeHitLayer,
     empty: dom.canvasEmpty,
   }, ws, canvasHooks);
@@ -87,6 +87,10 @@ async function boot() {
   placeToolbar();
   updateStatus();
 
+  if (data.unreadable?.length) {
+    modal('部分笔记无法读取', '<p>以下原文件已保留。修复后请重新打开笔记库。</p>' +
+      data.unreadable.map(name => '<div>' + escapeHtml(name) + '</div>').join(''));
+  }
   api.backup(ws.state, ws.notes, 'start', true).catch(() => {});
   window.addEventListener('beforeunload', () => {
     try { saveNow(); } catch (_e) { /* ignore */ }
@@ -95,8 +99,9 @@ async function boot() {
   // 主进程关窗口前会来要一次存盘：把分栏比例 / 选中项 / 字号一起写下去
   if (api.win && api.win.onFlushRequest) {
     api.win.onFlushRequest(async () => {
-      await saveNow();
+      if (!(await saveNow())) return false;
       await api.backup(ws.state, ws.notes, 'exit', true).catch(() => {});
+      return true;
     });
   }
   dom.canvas.focus?.();
@@ -138,14 +143,16 @@ const canvasHooks = {
       canvas.render();
     } else {
       // 换到别的卡片：拆掉旧线，按新端点重建
-      ws.removeLink(src, dst);
+      const style = ws.outgoing(ws.note(src)).get(dst);
+      disconnectNotes(src, dst);
       const ns = end === 'from' ? cardId : src;
       const nd = end === 'from' ? dst : cardId;
-      ws.addLink(ns, nd);
+      ws.addLink(ns, nd, style);
       ws.setSides(ns, nd, end === 'from'
         ? { from: side, to: sides.to }
         : { from: sides.from, to: side });
       canvas.selectedLink = { src: ns, dst: nd };
+      if (linkToolbarPair) linkToolbarPair = canvas.selectedLink;
       canvas.render();
     }
     scheduleSave();
@@ -178,6 +185,11 @@ const canvasHooks = {
     if (!pair) { if (dom.linkToolbar) dom.linkToolbar.hidden = true; linkToolbarPair = null; return; }
     showLinkToolbar(pair, x, y);
   },
+  onJumpGraph(target) {
+    const g = ws.graphs().find((x) => x.id === target || x.name === target);
+    if (!g) { flashStatus('目标图不存在了', 2000); return; }
+    switchGraph(g.id);
+  },
   onContext(kind, payload, x, y) { openContextMenu(kind, payload, x, y); },
 };
 
@@ -185,7 +197,14 @@ let wordCount = 0;
 let statusNoteUntil = 0;
 
 const paneHooks = {
+  onError(message) { flashStatus(message, 10000); },
   onWordCount(n) { wordCount = n; updateStatus(); },
+  /** 笔记里的"跳转按钮"被点击：切到目标图 */
+  onJumpGraph(target) {
+    const g = ws.graphs().find((x) => x.id === target || x.name === target);
+    if (!g) { flashStatus('目标图不存在了', 2000); return; }
+    switchGraph(g.id);
+  },
   onEdit() {
     scheduleSave();
     clearTimeout(paneHooks._t);
@@ -216,22 +235,15 @@ const paneHooks = {
   },
   onOpenNote(id) { selectNote(id, true); },
   onCreateMissing(title) { createMissing(title); },
-  onUnlink(srcId, dstId) {
-    pushUndo();
-    ws.removeLink(srcId, dstId);
-    canvas.render();
-    pane.renderMeta();
-    updateStatus();
-  },
+  onUnlink(srcId, dstId) { removeLink({ src: srcId, dst: dstId }); },
   onUnlinkText(id, title) {
     const note = ws.note(id);
     if (!note) return;
     pushUndo();
-    note.content = note.content.replace(`[[${title}]]`, title);
-    note.updated = Date.now();
-    showNote(note);
+    ws.updateLinkedText(note, mapWikiLinks(note.content, (name, original) =>
+      name === title ? name : original));
+    if (pane.note === note) pane.renderBlocks();
     canvas.reload();
-    scheduleSave();
   },
   onEscape() { dom.canvas.focus(); },
   onScale() { updateStatus(); scheduleSave(); },
@@ -311,6 +323,7 @@ function placeNote(noteId, x, y) {
 }
 
 function newNote(atWorld) {
+  pane.flush();
   pushUndo();
   const note = ws.createNote({});
   canvas.rebuild({ layout: false });      // 先把这张卡片的记录建出来（不要顺手重排/缩放）
@@ -359,12 +372,24 @@ async function deleteNote(id) {
   const ok = await api.confirm('删除笔记',
     `确定删除「${note.title || '未命名'}」吗？\n别处指向它的画布连接会一起清掉。`);
   if (!ok) return;
+  deleteCards([id]);
+}
+
+function deleteCards(ids) {
+  if (!ids.length) return;
+  pane.flush();
   pushUndo();
-  ws.deleteNote(id);
-  const rest = ws.notesOf();
-  canvas.rebuild();
-  if (rest.length) selectNote(rest[0].id, false);
-  else { canvas.selected = null; pane.show(null); }
+  for (const id of ids) ws.deleteNote(id);
+  canvas.multi.clear();
+  canvas.selected = ws.state.selected;
+  canvas.selectedLink = null;
+  hideLinkToolbar();
+  canvas.rebuild({ layout: false });
+  if (pane.note && !ws.note(pane.note.id)) {
+    const next = ws.note(canvas.selected) || ws.notesOf().find(n => canvas.visible(n));
+    if (next) selectNote(next.id);
+    else showNote(null);
+  }
   placeToolbar();
   updateStatus();
 }
@@ -375,12 +400,27 @@ function scheduleSave() {
   saveTimer = setTimeout(saveNow, 700);
 }
 
+let saveError = '';
 async function saveNow() {
   clearTimeout(saveTimer);
   saveTimer = null;
-  if (!ws) return;
-  pane.flush();
-  try { await api.saveAll(ws.state, ws.notes); } catch (_e) { /* ignore */ }
+  if (!ws) return false;
+  try {
+    if (pane.pendingImages.size) await Promise.all([...pane.pendingImages]);
+    pane.flush();
+    await api.saveAll(ws.state, ws.notes);
+    if (saveError) {
+      saveError = '';
+      dom.statusLeft.title = '';
+      flashStatus('已保存', 1800);
+    }
+    return true;
+  } catch (err) {
+    saveError = '保存失败，按 Ctrl+S 重试或使用文件菜单备份。' + err.message;
+    dom.statusLeft.title = saveError;
+    updateStatus();
+    return false;
+  }
 }
 
 function pushUndo() {
@@ -389,12 +429,14 @@ function pushUndo() {
 }
 
 function undo() {
+  pane.flush();
   if (!ws.undoStack.length) return;
   ws.undo();
   afterHistory();
 }
 
 function redo() {
+  pane.flush();
   if (!ws.redoStack.length) return;
   ws.redo();
   afterHistory();
@@ -430,12 +472,13 @@ function updateStatus() {
   const count = ws.notesOf().length;
   const links = ws.linkCount();
   // 左下不再显示图名 / 孤岛提示；这里只负责把过期的临时提示清掉
-  if (!statusNoteUntil || Date.now() > statusNoteUntil) dom.statusLeft.textContent = '';
+  if (saveError) dom.statusLeft.textContent = saveError;
+  else if (!statusNoteUntil || Date.now() > statusNoteUntil) dom.statusLeft.textContent = '';
   const words = Number(wordCount || 0).toLocaleString('en-US');
   dom.statusRight.textContent = `字号 ${Math.round(pane.scale * 100)}% · ${words} 字`;
   const z = Math.round(canvas.zoom * 100);
   dom.btnZoomReset.textContent = `${z}%`;
-  dom.canvasEmpty.hidden = !(ws.notesOf().length === 0 && !canvas.query);
+  dom.canvasEmpty.hidden = !(ws.notesOf().length === 0 && !ws.frames().length && !canvas.query);
 }
 
 /** 操作结果的临时提示（几秒后自动消失） */
@@ -445,7 +488,7 @@ function flashStatus(text, ms = 4000) {
   clearTimeout(flashStatus._t);
   flashStatus._t = setTimeout(() => {
     statusNoteUntil = 0;
-    dom.statusLeft.textContent = '';
+    dom.statusLeft.textContent = saveError;
   }, ms);
 }
 
@@ -484,7 +527,7 @@ function setCardColor(color) {
   note.color = color;
   note.updated = Date.now();
   canvas.render();
-  showNote(note);
+  if (pane.note === note) dom.noteAccent.style.background = note.color || 'var(--line)';
   syncSwatches();
   scheduleSave();
 }
@@ -763,15 +806,203 @@ function menuSpec(name) {
   ];
 }
 
+/** 画布上的卡片剪贴板（复制/剪切/粘贴） */
+let cardClip = [];
+let clipEdges = [];
+let clipCut = false;
+
+/** 要操作的卡片：多选时整组，否则就是右键点的那张 */
+function cardsToAct(id) {
+  const ids = canvas.selectedIds();
+  if (ids.includes(id)) return ids;
+  const note = ws.note(id);
+  return note && note.graph === ws.graphId && canvas.visible(note) ? [id] : [];
+}
+
+function snapshotCard(id) {
+  const note = ws.note(id);
+  const rec = canvas.records.get(id);
+  if (!note) return null;
+  return {
+    id, created: note.created, jumpTo: note.jumpTo, prevH: note.prevH,
+    title: note.title,
+    content: note.content || '',
+    color: note.color || '',
+    hideBody: Boolean(note.hideBody),
+    titleSize: Number(note.titleSize) || 14,
+    titleOffset: Number(note.titleOffset) || 0,
+    todo: Boolean(note.todo),
+    x: rec ? rec.x : 0,
+    y: rec ? rec.y : 0,
+    w: rec ? rec.w : 0,
+    h: rec ? rec.h : 0,
+  };
+}
+
+function copyCards(id, cut = false) {
+  pane.flush();
+  const ids = new Set(cardsToAct(id));
+  if (!ids.size) return;
+  cardClip = [...ids].map(snapshotCard).filter(Boolean);
+  clipCut = cut;
+  clipEdges = [];
+  for (const src of ws.notesOf()) {
+    for (const link of src.links || []) {
+      if (ids.has(src.id) || (cut && ids.has(link.id))) {
+        clipEdges.push({ src: src.id, link: { ...link }, sides: ws.getSides(src.id, link.id) });
+      }
+    }
+  }
+  if (!cut) flashStatus('已复制 ' + cardClip.length + ' 张卡片', 1600);
+}
+
+function cutCards(id) {
+  const ids = cardsToAct(id);
+  if (!ids.length) return;
+  copyCards(id, true);
+  deleteCards(ids);
+  flashStatus('已剪切 ' + ids.length + ' 张卡片', 2200);
+}
+
+function pasteCards(x, y) {
+  if (!cardClip.length) { flashStatus('剪贴板是空的', 1400); return; }
+  pushUndo();
+  // 首次剪切粘贴保留 ID。复制或重复粘贴时，组内引用映射到新卡片。
+  const created = [];
+  const remap = new Map();
+  const titles = new Map();
+  for (const snap of cardClip) {
+    const note = ws.createNote({
+      title: ws.uniqueTitle(snap.title || '新笔记'),
+      jumpTo: snap.jumpTo,
+      restoreId: clipCut ? snap.id : null,
+    });
+    if (note.id === snap.id) note.created = snap.created;
+    for (const key of ['content', 'color', 'hideBody', 'titleSize', 'titleOffset', 'todo', 'prevH']) {
+      note[key] = snap[key];
+    }
+    remap.set(snap.id, note.id);
+    titles.set(snap.title, note.title);
+    created.push({ note, snap });
+  }
+  for (const { note } of created) {
+    note.content = mapWikiLinks(note.content, (title, original) =>
+      titles.has(title) && titles.get(title) !== title ? `[[${titles.get(title)}]]` : original);
+  }
+  for (const { src, link, sides } of clipEdges) {
+    if (!remap.has(src) && !clipCut) continue;
+    const from = remap.get(src) || src;
+    const to = remap.get(link.id) || link.id;
+    if (ws.note(from)?.graph !== ws.graphId || ws.note(to)?.graph !== ws.graphId) continue;
+    ws.addLink(from, to, link);
+    if (sides) ws.setSides(from, to, sides);
+  }
+  clipCut = false;
+  // 建好记录之后再摆位置 —— 顺序反了就会被 rebuild 覆盖掉（布局丢失的根因）
+  canvas.rebuild({ layout: false });
+  const pt = (x != null && y != null)
+    ? canvas.toWorld(x - canvas.canvasRect.left, y - canvas.canvasRect.top)
+    : null;
+  created.forEach(({ note, snap }) => {
+    const rec = canvas.records.get(note.id);
+    if (!rec) return;
+    const px = snap.x + (pt ? pt[0] - cardClip[0].x : 40);
+    const py = snap.y + (pt ? pt[1] - cardClip[0].y : 40);
+    rec.x = Math.round(px);
+    rec.y = Math.round(py);
+    if (snap.w) rec.w = snap.w;
+    if (snap.h) rec.h = snap.h;
+    rec.explicit = true;
+    canvas.updateCardPosition(note.id);
+    canvas.updateCardSize(note.id);
+  });
+  canvas.render();
+  canvas.persistPositions();
+  canvas.select(null);
+  canvas.paintSelection();
+  updateStatus();
+  scheduleSave();
+  flashStatus('已粘贴 ' + cardClip.length + ' 张卡片', 1600);
+}
+
+/** 左键工具切换：拖动画布 ⇄ 画框选取 */
+function toggleToolMode() {
+  canvas.tool = canvas.tool === 'pan' ? 'select' : 'pan';
+  const btn = dom.btnToolMode;
+  if (btn) {
+    btn.classList.toggle('active', canvas.tool === 'pan');
+    btn.title = canvas.tool === 'pan' ? '左键：拖动画布（点击切到选取）' : '左键：选取（点击切到拖动）';
+  }
+  flashStatus(canvas.tool === 'pan' ? '左键：拖动画布' : '左键：框选', 1600);
+}
+
+function pickJumpTarget(point) {
+  const graphs = ws.graphs().filter(g => g.id !== ws.graphId);
+  if (!graphs.length) { flashStatus('请先新建另一张图'); return; }
+  const rect = canvas.canvasRect;
+  const [x, y] = canvas.toScreen(point);
+  openPopover(graphs.map(g => ({
+    label: g.name,
+    action: () => {
+      pushUndo();
+      const note = ws.createNote({ title: ws.uniqueTitle('跳转到 ' + g.name), jumpTo: g.id });
+      canvas.rebuild({ layout: false });
+      const rec = canvas.record(note.id);
+      placeNote(note.id, point[0] - rec.w / 2, point[1] - rec.h / 2);
+      canvas.render();
+    },
+  })), x + rect.left, y + rect.top);
+}
+
+function addFrameAt([x, y]) {
+  pushUndo();
+  const frame = ws.addFrame(x, y);
+  canvas.selectFrame(frame.id);
+  canvas.root.focus();
+  updateStatus();
+}
+
+function removeFrame(id) {
+  if (!canvas.frameById(id)) return;
+  pushUndo();
+  ws.removeFrame(id);
+  canvas.selectedFrame = null;
+  canvas.renderFrames();
+  updateStatus();
+}
+
+function frameMenu(id, x, y) {
+  const setColor = (border, fill) => {
+    pushUndo();
+    ws.setFrame(id, { border, fill });
+    canvas.renderFrames();
+  };
+  openPopover([
+    { label: '默认颜色', action: () => setColor('#5a5a5a', 'rgba(255,255,255,0.03)') },
+    { label: '蓝色画框', action: () => setColor('#659aff', '#659aff14') },
+    { label: '紫色画框', action: () => setColor('#a882ff', '#a882ff14') },
+    { sep: true },
+    { label: '删除画框', action: () => removeFrame(id) },
+  ], x, y);
+}
+
 function openContextMenu(kind, payload, x, y) {
   if (kind === 'node') {
     openPopover([
+      { label: '复制', action: () => copyCards(payload) },
+      { label: '剪切', action: () => cutCards(payload) },
+      { label: '粘贴', action: () => pasteCards(x, y) },
+      { sep: true },
       { label: '重命名…', action: () => { selectNote(payload, false); pane.focusTitle(); } },
       { label: '从这篇新建并链接', action: () => branchFrom(payload) },
       { label: '编辑这篇（焦点交给笔记）', action: () => { selectNote(payload, true); } },
       { sep: true },
       { label: '删除这篇笔记', action: () => deleteNote(payload) },
     ], x, y);
+    return;
+  }
+  if (kind === 'frame') {
+    frameMenu(payload, x, y);
     return;
   }
   if (kind === 'link') {
@@ -792,6 +1023,9 @@ function openContextMenu(kind, payload, x, y) {
   }
   openPopover([
     { label: '在这里新建笔记', action: () => newNote(payload) },
+    { label: '粘贴', action: () => pasteCards(x, y) },
+    { label: '添加跳转按钮…', action: () => pickJumpTarget(payload) },
+    { label: '添加画框', action: () => addFrameAt(payload) },
     { label: '整理布局', action: () => tidy() },
     { label: '适应窗口', action: () => canvas.fit() },
   ], x, y);
@@ -952,10 +1186,20 @@ function setLinkArrow(pair, arrow) {
   scheduleSave();
 }
 
+function disconnectNotes(src, dst) {
+  if (pane.note?.id === src) pane.flush();
+  const previous = ws.note(src)?.content;
+  ws.disconnect(src, dst);
+  if (pane.note?.id === src && pane.note.content !== previous) {
+    pane.renderBlocks();
+    pane.renderMeta();
+  }
+}
+
 function removeLink(pair) {
   pushUndo();
-  ws.removeLink(pair.src, pair.dst);
-  ws.clearSides(pair.src, pair.dst);
+  disconnectNotes(pair.src, pair.dst);
+  hideLinkToolbar();
   canvas.selectedLink = null;
   canvas.render();
   pane.renderMeta();
@@ -1005,7 +1249,9 @@ function openGraphMenu(x, y) {
 
 // ---------------------------------------------------------------- 图
 function newGraph() {
+  pane.flush();
   pushUndo();
+  dom.searchInput.value = ws.state.query = '';
   ws.addGraph();
   canvas.attach();
   pane.show(null);
@@ -1016,6 +1262,7 @@ function newGraph() {
 
 function switchGraph(gid) {
   saveNow();
+  dom.searchInput.value = ws.state.query = '';
   canvas.attach(gid);
   showNote(ws.note(ws.state.selected) || lastNoteOfGraph());
   refreshChrome();
@@ -1156,14 +1403,16 @@ function zoomNote(factor) {
 
 async function backupNow() {
   await saveNow();
-  const file = await api.backup(ws.state, ws.notes, 'manual', true);
+  let file;
+  try { file = await api.backup(ws.state, ws.notes, 'manual', true); }
+  catch (err) { flashStatus('备份失败：' + err.message, 8000); return; }
   flashStatus(file ? `已备份整库快照：${file.split('\\').pop()}` : '（无变化）');
   setTimeout(updateStatus, 4000);
 }
 
 /** 删掉没有被任何笔记引用的图片（图片存在库里，界面不显示路径） */
 async function cleanupImages() {
-  await saveNow();
+  if (!(await saveNow())) return;
   const stats = await api.images.stats();
   if (!stats.count) {
     flashStatus('库里还没有图片');
@@ -1173,7 +1422,15 @@ async function cleanupImages() {
   const ok = await api.confirm('清理图片',
     `库里有 ${stats.count} 张图片。\n删掉没有被任何笔记引用的那些吗？（不影响笔记正文）`);
   if (!ok) return;
-  const res = await api.images.cleanup(ws.notes);
+  let res;
+  try {
+    if (!(await saveNow())) return;
+    res = await api.images.cleanup({ ...ws.notes, ...Object.fromEntries(
+      cardClip.map((snap, i) => ['clip-' + i, snap])) });
+  } catch (err) {
+    flashStatus('图片清理已取消：' + err.message, 8000);
+    return;
+  }
   flashStatus(`图片清理：删除 ${res.removed} 张，保留 ${res.kept} 张`);
   setTimeout(updateStatus, 4000);
 }
@@ -1242,8 +1499,11 @@ function showHelp() {
       <ul>
         <li><b>单击正文任意一段</b>，光标就落在那里，边写边排版 —— 没有"编辑 / 预览"开关。</li>
         <li>回车在光标处拆成两段；Shift+回车在段内换行；段首按退格并进上一段。</li>
-        <li><b>右键正文任意一段</b>弹出块类型菜单：正文 / 标题 1-3 / 无序 / 有序 / 待办 / 引用 / 代码 / 公式 / 分割线。</li>
-        <li>也可以直接打 <b># </b>、<b>- </b>、<b>1. </b>、<b>[] </b>、<b>&gt; </b>、<b>\`\`\`</b>，会自动变成对应块。</li>
+        <li><b>右键正文任意一段</b>，在「块的格式」中选择标题、列表、表格、代码、公式等格式。</li>
+        <li>用「中线块」左右对照，拖动中线调整栏宽。用「展开块」收起正文，保留标题。</li>
+        <li>右键选择「块的格式」→「手写块」，用鼠标、触控笔或手指书写。数位笔支持压感，橡皮擦按整笔擦除。拖动底边可向下加纸或向上收回空白。Ctrl+Z 撤销，回车在下方继续输入文字。</li>
+        <li><b>分割线不能编辑</b>：把光标放到它下面那段的开头按退格，或上面那段的末尾按 Delete，就能删掉它；也可以右键分割线 →「删除这一块」。</li>
+        <li>输入 <b># </b>、<b>- </b>、<b>[] </b>、<b>&gt; </b>、<b>\`\`\`</b> 可自动转换格式。手动输入 1. 会保留为正文，有序列表请从「块的格式」选择。</li>
         <li>列表里 <b>Tab</b> 缩进、<b>Shift+Tab</b> 反缩进；块尾按 ↓ 或块首按 ↑ 可以跨段移动光标。</li>
         <li>正文写 [[另一篇标题]] 建立链接：蓝色可点，橙色说明还没有这篇，点一下即创建。</li>
         <li>Ctrl+V 直接粘图片（或把图片拖进来），图存进库里，正文只留 ![[文件名]]。</li>
@@ -1261,7 +1521,7 @@ function showHelp() {
 function showAbout() {
   modal('关于图屿笔记', `
     <div class="help">
-      <p><strong>图屿笔记 · Tuyu Notes 1.0.21</strong></p>
+      <p><strong>图屿笔记 · Tuyu Notes 1.0.22</strong></p>
       <p>一个装在自己电脑上的双栏笔记程序：左栏是知识体系图，右栏是选中笔记的内容。
          笔记、图片、备份都存在本机，<b>不联网也能用</b>，也不会上传任何内容。</p>
       <p>数据放在 %LOCALAPPDATA%\\TuyuNotes\\data：一篇笔记一个 JSON 文件，图片在 data\\image，
@@ -1301,6 +1561,7 @@ function bindChrome() {
   });
 
   dom.searchInput.addEventListener('input', () => {
+    canvas.clearSelection();
     canvas.query = dom.searchInput.value;
     ws.state.query = dom.searchInput.value;
     canvas.render();
@@ -1309,6 +1570,7 @@ function bindChrome() {
   });
   dom.focusBtn.addEventListener('click', () => setFocusOnly(!canvas.focusOnly));
 
+  if (dom.btnToolMode) dom.btnToolMode.addEventListener('click', () => toggleToolMode());
   dom.btnTidy.addEventListener('click', () => tidy());
   dom.btnUndo.addEventListener('click', () => undo());
   dom.btnRedo.addEventListener('click', () => redo());
@@ -1550,21 +1812,10 @@ function bindShortcuts() {
     if (!inCanvas) return;
     if (e.key === 'F5') { e.preventDefault(); relayout(); return; }
     if (e.key === 'f' || e.key === 'F') { e.preventDefault(); canvas.fit(); return; }
-    if (e.key === 'Delete' && (canvas.selected || (canvas.multi && canvas.multi.size))) {
+    if (e.key === 'Delete') {
       e.preventDefault();
-      // 多选时删掉整组
-      const ids = canvas.multi && canvas.multi.size > 1 ? [...canvas.multi] : [canvas.selected];
-      pushUndo();
-      for (const id of ids) {
-        if (!id) continue;
-        ws.deleteNote(id);
-      }
-      canvas.multi.clear();
-      canvas.selected = null;
-      canvas.render();
-      updateStatus();
-      scheduleSave();
-      return;
+      if (canvas.selectedFrame) removeFrame(canvas.selectedFrame);
+      else deleteCards(canvas.selectedIds());
     }
   });
 
@@ -1589,6 +1840,7 @@ window.__fyn = {
   get canvas() { return canvas; },
   get pane() { return pane; },
   newNote, deleteNote, selectNote, switchGraph, newGraph, tidy, relayout,
+  copyCards, cutCards, pasteCards,
   setCardColor, openPopover, menuSpec, saveNow, undo, redo, zoomNote,
   setFocusOnly, setViewMode, applyWindowFit, placeToolbar, api, geometry, setLinkShape, setLinkArrow,
   followLink, createMissing, branchFrom, repinLink, removeLink, repinAll,

@@ -127,7 +127,7 @@ function register() {
   // 重启：先存盘再重新拉起进程
   ipcMain.handle('win:relaunch', async () => {
     const w = currentWindow();
-    await flushWindow(w);
+    if (!(await flushWindow(w))) return false;
     app.relaunch();
     app.exit(0);
     return true;

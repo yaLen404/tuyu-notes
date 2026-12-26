@@ -142,9 +142,9 @@ input, textarea { font: inherit; color: inherit; background: none; border: 0; ou
 .world { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; will-change: transform; }
 .cards { position: absolute; left: 0; top: 0; }
 .edges { position: absolute; left: 0; top: 0; overflow: visible; width: 1px; height: 1px; }
-.edges path.edge { fill: none; stroke: #5a5a5a; stroke-width: 1.5; stroke-linecap: round; }
+.edges path.edge { fill: none; stroke: #5a5a5a; stroke-linecap: round; }
 .edges path.edge.hover { stroke: #a3a3a3; }
-.edges path.edge.selected { stroke: var(--accent-soft); stroke-width: 2.2; }
+.edges path.edge.selected { stroke: var(--accent-soft); }
 .edges path.hit { fill: none; stroke: transparent; stroke-width: 14; cursor: pointer; }
 
 /* 卡片 */
@@ -666,6 +666,66 @@ body.split-resizing { cursor: col-resize; user-select: none; }
 /* 源码块：整段是渲染结果，点开才换成输入框 */
 .blk[data-kind="source"] { cursor: text; }
 .blk[data-kind="source"]:hover { background: var(--panel); }
+/* 手写块和卡片共用同一套矢量笔迹，工具只出现在笔记栏。 */
+/* 拖动底边时预留滚动条宽度，避免纸张和笔迹突然缩放。 */
+.preview:has(.ink-sheet) { scrollbar-gutter: stable; }
+.ink-paper { display: block; width: 100%; height: auto; }
+.card-body .ink-paper { pointer-events: none; }
+.blk-handwriting {
+  margin: 7px 0; padding: 0; overflow: clip; user-select: none;
+  border: 1px solid var(--line); border-radius: 9px; background: var(--card);
+}
+.blk-handwriting:focus-within, .blk-handwriting.sel { border-color: #67528b; }
+.ink-tools {
+  position: sticky; top: 0; z-index: 2;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  padding: 6px 9px; background: var(--head); border-bottom: 1px solid var(--line);
+  font-size: 12px; color: var(--muted);
+}
+.ink-tools > div { display: flex; align-items: center; gap: 2px; }
+.ink-tools > div:last-child { margin-left: auto; }
+.ink-tools button {
+  display: grid; place-items: center; height: 28px; min-width: 28px;
+  border-radius: 5px; color: var(--text);
+}
+.ink-tools button:hover:enabled { background: var(--hover); }
+.ink-tools button:disabled { opacity: .38; cursor: default; }
+.ink-tools button[aria-pressed="true"] { background: #483568; color: #dfceff; }
+.ink-tools svg {
+  width: 17px; height: 17px; fill: none; stroke: currentColor;
+  stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+.ink-tools i { width: 13px; aspect-ratio: 1; border-radius: 50%; background: currentColor; }
+.ink-tools [data-ink^="color-"][aria-pressed="true"] { background: transparent; }
+.ink-tools [data-ink^="color-"][aria-pressed="true"] i { outline: 1px solid white; outline-offset: 3px; }
+.ink-tools [data-ink="clear"] { padding: 0 6px; }
+.ink-tools [data-ink="clear"]:enabled:hover { color: #ff9189; }
+.ink-sheet {
+  position: relative; background: radial-gradient(circle, #38383c .85px, transparent 1px) center top / 18px 18px;
+}
+.ink-sheet .ink-paper { cursor: crosshair; touch-action: none; outline: none; }
+.ink-sheet:has(.ink-eraser-cursor:not([hidden])) .ink-paper { cursor: none; }
+.ink-eraser-cursor {
+  position: absolute; left: 0; top: 0; z-index: 1; pointer-events: none;
+  aspect-ratio: 1; border-radius: 50%; border: 1.5px solid white;
+  box-shadow: 0 0 0 1px #151515, inset 0 0 0 1px #151515;
+  background: radial-gradient(circle, white 1px, #191919 1.5px, transparent 2px), #ffffff1c;
+}
+.ink-extend {
+  display: grid; place-items: center; height: 22px; cursor: ns-resize; touch-action: none;
+  color: var(--muted); border-top: 1px solid var(--line); background: var(--head);
+}
+.ink-extend::before {
+  content: ""; width: 44px; height: 4px; border-radius: 2px; background: currentColor;
+}
+.ink-extend:is(:hover, :focus-visible, .resizing) {
+  background: var(--hover); color: var(--accent-soft); border-color: currentColor;
+}
+.ink-sheet:has(.ink-paper:empty)::after {
+  content: "在这里自由书写"; position: absolute; inset: 0;
+  display: grid; place-items: center; color: var(--muted); font-size: 13px; pointer-events: none;
+}
+
 /* 分割线是纯装饰：不可编辑、不显示输入框，指针也不摆出"可以打字"的样子 */
 .blk[data-kind="hr"] { cursor: default; }
 .blk[data-kind="hr"] hr { pointer-events: none; }
@@ -980,7 +1040,7 @@ html, body, #app, #canvas, #preview, .canvas, .preview, .pane {
 .card.jump:hover .jump-pill { color: var(--accent); }
 
 /* 画框层：在卡片下面，不遮挡任何卡片 */
-.frames { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+.frames { position: absolute; inset: 0; z-index: -1; pointer-events: none; }
 .frame {
   position: absolute; pointer-events: auto;
   border: 1px solid #5a5a5a; border-radius: 8px;

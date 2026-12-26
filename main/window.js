@@ -7,7 +7,7 @@
  */
 
 const path = require('path');
-const { BrowserWindow, screen, ipcMain } = require('electron');
+const { BrowserWindow, screen, ipcMain, dialog } = require('electron');
 
 const MIN_W = 640;
 const MIN_H = 560;
@@ -30,6 +30,7 @@ function createWindow(options = {}) {
     skipTaskbar: !show,        // 自检/截图用的隐藏窗口不进任务栏、不占屏幕
     backgroundColor: '#161616',
     title: 'Tuyu Notes',
+    icon: path.join(__dirname, '..', 'assets', 'tuyu.ico'),
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload.js'),
       contextIsolation: true,
@@ -79,39 +80,45 @@ function createWindow(options = {}) {
 
   // 关窗口前先让渲染进程把状态存完（分栏比例、选中项、字号…），
   // 不然刚拖完分栏就点关闭，写入可能还没落盘。
-  let flushed = false;
-  win.on('close', (e) => {
-    if (flushed) return;
+  let closing = false;
+  win.on('close', async (e) => {
     e.preventDefault();
-    flushWindow(win).then(() => {
-      flushed = true;
-      if (!win.isDestroyed()) win.destroy();
-    });
+    if (closing) return;
+    closing = true;
+    const ok = await flushWindow(win);
+    if (ok && !win.isDestroyed()) win.destroy();
+    closing = false;
   });
-
   return win;
 }
 
-/** 让渲染进程存一次盘；700ms 没回应就当作存过了，别卡住窗口 */
-function flushWindow(win) {
-  return new Promise((resolve) => {
-    if (!win || win.isDestroyed()) { resolve(); return; }
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
+let flushSequence = 0;
+
+// 超时或保存失败时默认留在编辑器，只有明确选择放弃才退出。
+async function flushWindow(win) {
+  if (!win || win.isDestroyed()) return true;
+  const requestId = ++flushSequence;
+  const saved = await new Promise((resolve) => {
+    const finish = (ok) => {
       clearTimeout(timer);
-      ipcMain.removeListener('app:flush-done', finish);
-      resolve();
+      ipcMain.removeListener('app:flush-done', onDone);
+      resolve(ok);
     };
-    const timer = setTimeout(finish, 700);
-    ipcMain.once('app:flush-done', finish);
-    try {
-      win.webContents.send('app:flush');
-    } catch (_e) {
-      finish();
-    }
+    const onDone = (event, id, ok) => {
+      if (id === requestId && !win.isDestroyed() && event.sender === win.webContents) finish(ok === true);
+    };
+    const timer = setTimeout(() => finish(false), 10000);
+    ipcMain.on('app:flush-done', onDone);
+    try { win.webContents.send('app:flush', requestId); }
+    catch (_err) { finish(false); }
   });
+  if (saved || win.isDestroyed()) return true;
+  const result = await dialog.showMessageBox(win, {
+    type: 'warning', title: '保存未完成',
+    message: '未能确认保存成功。直接退出可能丢失修改。',
+    buttons: ['返回笔记', '放弃修改并退出'], defaultId: 0, cancelId: 0,
+  });
+  return result.response === 1;
 }
 
 function clampBounds(bounds) {

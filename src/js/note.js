@@ -9,14 +9,16 @@
  */
 
 import {
-  parseBlocks, blockToLines, blockToHtml, htmlToInline, inline, escapeHtml,
+  parseBlocks, blockToLines, blockToHtml, htmlToInline, inline, escapeHtml, noteText,
 } from './markdown.js';
 import {
   INDENT_UNIT, TAB_CHAR, detectLanguage, highlight, normalizeLang, searchLanguages,
 } from './code.js';
 
-/** 这些块没有富文本编辑，点开是改源码。代码块单独走"原地编辑"，不在这里。 */
-const SOURCE_BLOCKS = ['math', 'table', 'hr'];
+import { bindHandwriting, handwritingHtml, INK_LINE } from './handwriting.js';
+
+/** 这些块不参与富文本合并、文字着色等操作。 */
+const SOURCE_BLOCKS = ['math', 'table', 'hr', 'handwriting'];
 
 /** 停手多久后自动猜代码语言 */
 const AUTO_LANG_DELAY = 650;
@@ -43,6 +45,7 @@ export class NotePane {
     this._langIndex = -1;     // 语言下拉里高亮的那一项
     this._langFiltered = [];
     this._langCaret = null;   // 改语言前代码块里的光标，选完语言要还回去
+    this.pendingImages = new Set();
     this._autoLangTimers = new Map();   // 代码块自动识别语言的定时器
     this._windowBlurred = false;
 
@@ -151,6 +154,8 @@ export class NotePane {
 
   // ---------------------------------------------------------------- 显示
   show(note, mode) {
+    if (this.note && this.ws.note(this.note.id) === this.note) this.commitTitle();
+    else clearTimeout(this._titleTimer);
     this.clearAutoLangTimers();
     this.commitLangIfNeeded();                // 语言框里刚打的字别丢
     this.commitSource();                      // 先把上一篇里正在编辑的源码块提交掉
@@ -236,6 +241,16 @@ export class NotePane {
       }
     });
     this.dom.preview.innerHTML = body.join('');
+    for (const el of this.dom.preview.querySelectorAll('.blk-handwriting')) {
+      const index = Number(el.dataset.i);
+      const block = blocks[index];
+      bindHandwriting(el, block, () => {
+        if (this._blocks[index] !== block) return;
+        this._lastEdit = index;
+        this.writeBack({ forceHistory: true });
+        this._lastPush = 0;
+      });
+    }
     this.syncScale();
     this.initCodeEditors();
     this.markTopHeading();
@@ -380,6 +395,10 @@ export class NotePane {
     if (block.type === 'code') {
       return `<div class="${cls.join(' ')}" data-i="${i}" data-kind="code" data-lang="${escapeHtml(block.lang || '')}"${pad}>`
         + this.codeEditorHtml() + '</div>';
+    }
+    if (block.type === 'handwriting') {
+      return `<div class="${cls.join(' ')}" data-i="${i}" data-kind="handwriting" contenteditable="false">`
+        + handwritingHtml(block) + '</div>';
     }
     if (block.type === 'hr') {
       // 分割线是纯装饰块：没有可编辑的内容，也不许光标落进来
@@ -1307,6 +1326,7 @@ export class NotePane {
   focusBlockAtPoint(index, x, y) {
     const el = this.blkEl(index);
     if (!el) return false;
+    if (el.dataset.kind === 'handwriting') { this.focusBlock(index); return true; }
     if (el.dataset.kind === 'hr') {
       // 分割线不可编辑：点到它旁边的留白时，光标交给上 / 下一块
       const box = el.getBoundingClientRect();
@@ -2122,6 +2142,11 @@ export class NotePane {
       this.focusSplitSide(index, 'left', where);
       return;
     }
+    if (blk.type === 'handwriting') {
+      window.getSelection()?.removeAllRanges();
+      this.blkEl(index)?.querySelector('.ink-paper')?.focus();
+      return;
+    }
     if (blk.type === 'hr') {
       // 分割线没有可编辑内容：↑ / ↓ 跨块时直接跳过它
       const dir = where === 'start' ? 1 : -1;
@@ -2266,6 +2291,19 @@ export class NotePane {
   convertBlock(index, type) {
     const blk = this._blocks[index];
     if (!blk || !this.note) return;
+    if (type === 'handwriting') {
+      if (blk._splitGroup || blk._expandGroup) return;
+      // 仅空段落原地替换，已有内容一律保留。
+      const empty = ['empty', 'p'].includes(blk.type) && !blk.inline;
+      const at = empty ? index : index + 1;
+      this._blocks.splice(at, empty ? 1 : 0, { type, strokes: [] });
+      this._sel.clear();
+      this.writeBack({ forceHistory: true });
+      this.renderBlocks();
+      this.focusBlock(at);
+      return;
+    }
+    if (blk.type === 'handwriting' && blk.strokes.length) return;
     const wasCode = blk.type === 'code';
     const wasSplit = blk.type === 'split';
     const text = blk.type === 'code' || blk.type === 'math' || blk.type === 'table'
@@ -2331,7 +2369,7 @@ export class NotePane {
     const blk = this._blocks[index];
     const el = this.blkEl(index);
     if (!blk || !el) return;
-    if (blk.type === 'hr') return;      // 分割线没有源码可改
+    if (blk.type === 'hr' || blk.type === 'handwriting') return;
     if (blk.type === 'code') { this.focusCode(index, 'end'); return; }
     if (this._sourceIndex === index) return;
     this.commitSource();
@@ -2744,7 +2782,7 @@ export class NotePane {
     const picked = window.getSelection ? String(window.getSelection() || '') : '';
     if (picked) return picked;
     return this.selectedIndexes()
-      .map((i) => this._blocks[i] && blockTextOf(this._blocks[i]))
+      .map((i) => this._blocks[i]?.type === 'handwriting' ? this.blockText(i) : blockTextOf(this._blocks[i]))
       .filter(Boolean)
       .join('\n\n');
   }
@@ -2871,6 +2909,7 @@ export class NotePane {
       setTimeout(() => window.addEventListener('pointerdown', this._closeMenuOnOutside, true), 0);
       return;
     }
+    const hasInk = this._blocks[index]?.type === 'handwriting' && this._blocks[index].strokes.length;
     const isCodeBlock = Boolean(this._blocks[index] && this._blocks[index].type === 'code');
     const canColor = Boolean(this._blocks[index] && !isCodeBlock
       && !SOURCE_BLOCKS.includes(this._blocks[index].type));
@@ -2885,7 +2924,8 @@ export class NotePane {
       '<button data-act="select">全选</button>',
       isCodeBlock ? '<button data-act="copy-code">复制代码</button>' : '',
       '<div class="sep"></div>',
-      '<button data-act="type" class="has-sub">块的格式<span class="sub-arrow">▸</span></button>',
+      hasInk ? '<button data-act="add-ink">下方插入手写块</button>'
+        : '<button data-act="type" class="has-sub">块的格式<span class="sub-arrow">▸</span></button>',
       canColor ? '<button data-act="color" class="has-sub">颜色<span class="sub-arrow">▸</span></button>' : '',
       '<button data-act="del">删除这一块</button>',
     ].join('');
@@ -2903,7 +2943,8 @@ export class NotePane {
       if (act === 'cut') {
         if (image) this.cutImageElement(image, index);
         else this.cutBlock(index);
-      } else if (act === 'copy') this.copyBlock(index);
+      } else if (act === 'add-ink') this.convertBlock(index, 'handwriting');
+      else if (act === 'copy') this.copyBlock(index);
       else if (act === 'copy-image') this.copyImageElement(image, index);
       else if (act === 'copy-ref') {
         const clip = window.tuyu && window.tuyu.clipboard;
@@ -2916,7 +2957,7 @@ export class NotePane {
       else if (act === 'del') this.removeBlock(index);
     });
     const typeBtn = menu.querySelector('[data-act="type"]');
-    typeBtn.addEventListener('mouseenter', () => this.openTypeSubMenu(index, typeBtn));
+    typeBtn?.addEventListener('mouseenter', () => this.openTypeSubMenu(index, typeBtn));
     const colorBtn = menu.querySelector('[data-act="color"]');
     if (colorBtn) colorBtn.addEventListener('mouseenter', () => this.openColorSubMenu(index, colorBtn));
 
@@ -3136,11 +3177,14 @@ export class NotePane {
     const items = [
       ['p', '正文'], ['h1', '标题 1'], ['h2', '标题 2'], ['h3', '标题 3'],
       ['bullet', '无序列表'], ['num', '有序列表'], ['task', '待办'],
-      ['quote', '引用'], ['code', '代码块'], ['math', '公式'], ['table', '表格'], ['split', '中线块'], ['expand', '展开块'], ['hr', '分割线'],
+      ['quote', '引用'], ['code', '代码块'], ['math', '公式'], ['table', '表格'], ['handwriting', '手写块'], ['split', '中线块'], ['expand', '展开块'], ['hr', '分割线'],
     ];
     const targetBlock = !Array.isArray(target) ? this._blocks[target] : null;
     const nestedGroup = Boolean(targetBlock && (targetBlock._splitGroup || targetBlock._expandGroup));
-    const visible = items.filter(([t]) => !(nestedGroup && (t === 'split' || t === 'expand')));
+    const visible = items.filter(([t]) => {
+      if (t === 'handwriting') return targetBlock && !nestedGroup;
+      return !(nestedGroup && (t === 'split' || t === 'expand'));
+    });
     const sub = document.createElement('div');
     sub.className = 'blk-menu slash sub';
     if (Array.isArray(target) && target.length > 1) sub.dataset.batch = '1';
@@ -3162,9 +3206,9 @@ export class NotePane {
   convertBlocks(indexes, type) {
     if (!this.note) return;
     const idxs = [...new Set(indexes)]
-      .filter((i) => Number.isInteger(i) && this._blocks[i])
+      .filter((i) => Number.isInteger(i) && this._blocks[i] && this._blocks[i].type !== 'handwriting')
       .sort((a, b) => a - b);
-    if (!idxs.length) return;
+    if (!idxs.length || type === 'handwriting') return;
     const textOf = (b) => (['code', 'math', 'table'].includes(b.type)
       ? String(b.src || '')
       : (b.type === 'split'
@@ -3320,12 +3364,19 @@ export class NotePane {
     const blk = this._blocks[index];
     if (!blk) return '';
     if (blk.type === 'code') return blk.src || '';
+    if (blk.type === 'handwriting') return blockToLines(blk)[0];
     const txt = this.editableEl(index);
     return txt ? htmlToInline(txt.innerHTML) : '';
   }
 
   selectBlock(index) {
     const blk = this._blocks[index];
+    if (blk?.type === 'handwriting') {
+      this.focusBlock(index);
+      this._sel = new Set([index]);
+      this.repaintSelection();
+      return;
+    }
     if (blk && blk.type === 'code') {
       const ta = this.codeInput(index);
       if (!ta) return;
@@ -3354,6 +3405,7 @@ export class NotePane {
   }
 
   async copyBlock(index) {
+    if (this._blocks[index]?.type === 'handwriting') return window.tuyu?.clipboard?.write(this.blockText(index));
     const pickedCode = this.codePicked(index);
     const sel = window.getSelection();
     const picked = pickedCode || (sel && !sel.isCollapsed ? sel.toString() : '');
@@ -3398,6 +3450,15 @@ export class NotePane {
   }
 
   async cutBlock(index) {
+    const sheet = this._blocks[index];
+    if (sheet?.type === 'handwriting') {
+      const clip = window.tuyu?.clipboard;
+      if (!clip) return;
+      const content = this.blockText(index);
+      await clip.write(content);
+      if (this._blocks[index] === sheet && this.blockText(index) === content) this.removeBlock(index);
+      return;
+    }
     const pickedCode = this.codePicked(index);
     const sel = window.getSelection();
     const picked = pickedCode || (sel && !sel.isCollapsed ? sel.toString() : '');
@@ -3431,8 +3492,14 @@ export class NotePane {
   async pasteBlock(index) {
     const clip = window.tuyu && window.tuyu.clipboard;
     if (!clip) return;
+    const target = this._blocks[index];
     const text = await clip.read();
-    if (!text) return;
+    if (!text || !target || target !== this._blocks[index]) return;
+    if (target.type === 'handwriting' || (this.editableEl(index) && !target._splitGroup && !target._expandGroup
+      && text.split('\n').some(line => INK_LINE.test(line)))) {
+      this.pasteMarkdown(text, index);
+      return;
+    }
     this.focusBlock(index, 'end');
     this.insertIntoEditable(text);
     const blk = this._blocks[index];
@@ -3441,6 +3508,32 @@ export class NotePane {
 
   onPreviewKey(e) {
     const source = e.target;
+    const sheet = source.closest?.('.blk-handwriting');
+    if (sheet) {
+      const index = Number(sheet.dataset.i);
+      if (source.closest('button')) return;
+      const ctrl = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (ctrl && (key === 'c' || key === 'x')) {
+        e.preventDefault();
+        if (key === 'c') this.copyBlock(index);
+        else this.cutBlock(index);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        this.appendAfter(index);
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        const dir = e.key === 'ArrowUp' ? -1 : 1;
+        const next = this.ruleNeighbor(index, dir);
+        if (next >= 0) this.focusBlock(next, dir > 0 ? 'start' : 'end');
+        else if (dir > 0) this.appendAfter(index);
+      } else if (key === 'delete' || key === 'backspace') {
+        e.preventDefault();
+        if (this._sel.size) this.deleteSelectedBlocks();
+        else if (!this._blocks[index].strokes.length) this.removeBlock(index);
+      }
+      return;
+    }
     if (source && source.classList && source.classList.contains('code-input')) {
       this.onCodeKey(e, source);
       return;
@@ -4163,7 +4256,7 @@ export class NotePane {
     while (blocks.length && blocks[0].type === 'empty') blocks.shift();
     while (blocks.length && blocks[blocks.length - 1].type === 'empty') blocks.pop();
     if (!blocks.length) return;
-    const replace = !String(blk.inline || '').trim();
+    const replace = blk.type !== 'handwriting' && !String(blk.inline || '').trim();
     if (replace) this._blocks.splice(index, 1, ...blocks);
     else this._blocks.splice(index + 1, 0, ...blocks);
     this.writeBack({ forceHistory: true });
@@ -4175,6 +4268,13 @@ export class NotePane {
     if (!this.note) return;
     const file = this.imageFileOf(e.clipboardData);
     if (file) { e.preventDefault(); this.attachImage(file); return; }
+    const sheet = e.target.closest?.('.blk-handwriting');
+    if (sheet) {
+      e.preventDefault();
+      const text = e.clipboardData?.getData('text/plain');
+      if (text) this.pasteMarkdown(text, Number(sheet.dataset.i));
+      return;
+    }
     // 富文本块里只接受纯文本，别把外部的花样式带进来
     let txt = e.target.closest && e.target.closest('.blk-txt');
     if (!txt && e.target === this.dom.preview) {
@@ -4193,7 +4293,8 @@ export class NotePane {
       return;
     }
     // 带 Markdown 结构的整段内容：交给 parseBlocks，别按行拆成 p
-    if (text.includes('\n') && this.looksLikeMarkdownPaste(text)) {
+    if ((text.includes('\n') && this.looksLikeMarkdownPaste(text))
+      || (text.includes('<!--fyn-ink:') && text.split('\n').some(line => INK_LINE.test(line)))) {
       this.pasteMarkdown(text, index);
       return;
     }
@@ -4357,11 +4458,13 @@ export class NotePane {
     const items = [
       ['p', '正文'], ['h1', '标题 1'], ['h2', '标题 2'], ['h3', '标题 3'],
       ['bullet', '无序列表'], ['num', '有序列表'], ['task', '待办'],
-      ['quote', '引用'], ['code', '代码块'], ['math', '公式'], ['table', '表格'], ['split', '中线块'], ['expand', '展开块'], ['hr', '分割线'],
+      ['quote', '引用'], ['code', '代码块'], ['math', '公式'], ['table', '表格'], ['handwriting', '手写块'], ['split', '中线块'], ['expand', '展开块'], ['hr', '分割线'],
     ];
     const menu = document.createElement('div');
     menu.className = 'blk-menu slash';
-    menu.innerHTML = items.map(([t, label]) => `<button data-type="${t}">${label}</button>`).join('');
+    const block = this._blocks[index];
+    menu.innerHTML = items.filter(([t]) => t !== 'handwriting' || !(block._splitGroup || block._expandGroup))
+      .map(([t, label]) => `<button data-type="${t}">${label}</button>`).join('');
     this.placeMenu(menu, anchorRect.left, anchorRect.bottom + 4);
     this._menuEl = menu;
     menu.addEventListener('mousedown', (ev) => ev.preventDefault());
@@ -4402,6 +4505,7 @@ export class NotePane {
 
   /** 切换 / 保存前调用：提交源码块和语言框，把块内容写回笔记 */
   flush() {
+    this.commitTitle();
     this.commitLangIfNeeded();
     this.commitSource();
     this.writeBack();
@@ -4472,7 +4576,17 @@ export class NotePane {
   }
 
   /** 存进库里的 image 目录，正文里只写文件名（界面上不出现任何路径） */
-  async attachImage(file) {
+  attachImage(file) {
+    const pending = this.saveAndInsertImage(file).catch(err => {
+      this.hooks.onError?.('图片插入失败：' + err.message);
+    }).finally(() => this.pendingImages.delete(pending));
+    this.pendingImages.add(pending);
+    return pending;
+  }
+
+  async saveAndInsertImage(file) {
+    const ownerId = this.note?.id;
+    if (!ownerId) return;
     const api = window.tuyu && window.tuyu.images;
     if (!api) return;
     // 没有正在编辑的块时，先落到最后编辑过的那一块
@@ -4485,7 +4599,18 @@ export class NotePane {
     const res = await api.save(buffer, ext);
     const name = res && res.name;
     if (!name) return;
-    this.insertText(`![[${name}]]`);
+    const owner = this.ws.note(ownerId);
+    if (!owner) return;
+    const embed = `![[${name}]]`;
+    if (this.note === owner && this.activeEditor()) {
+      this.insertText(embed);
+    } else {
+      // 切走后原来的选区已失效，追加到原笔记，保留等待期间写入的内容。
+      owner.content = [owner.content, embed].filter(Boolean).join('\n\n');
+      owner.updated = Date.now();
+      if (this.note === owner) this.renderBlocks();
+      this.hooks.onEdit?.(owner.id);
+    }
     if (this.hooks.onImage) this.hooks.onImage(name);
   }
 
@@ -4532,6 +4657,10 @@ export class NotePane {
   /** 在当前光标处插入一段文本（图片引用等）。富文本块里插的是 markdown 片段。 */
   insertText(text) {
     const el = this.activeEditor();
+    if (el?.classList.contains('blk-handwriting')) {
+      this.pasteMarkdown(text, Number(el.dataset.i));
+      return;
+    }
     if (!el) return;
     if (el.tagName === 'TEXTAREA') {
       const start = el.selectionStart == null ? el.value.length : el.selectionStart;
@@ -4603,8 +4732,7 @@ export class NotePane {
 
   /** 字数：去掉 markdown 符号、围栏和空白之后剩下的字符（中文按字、英文按词） */
   wordCount(note) {
-    const raw = String((note && note.content) || '')
-      .replace(/`{3,}[\s\S]*?`{3,}/g, ' ')
+    const raw = noteText(note?.content, false)
       .replace(/!\[\[[^\]]*\]\]/g, ' ')
       .replace(/\[\[([^\]]*)\]\]/g, '$1')
       .replace(/[#*`>~|]/g, ' ');

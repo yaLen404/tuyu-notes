@@ -31,7 +31,20 @@ function argValue(name) {
   return hit ? hit.slice(name.length + 1) : null;
 }
 
-app.whenReady().then(() => {
+// 一个笔记库只由一个应用实例写入。
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+  app.whenReady().then(openMainWindow);
+}
+
+function openMainWindow() {
   app.setAppUserModelId('com.yalen.tuyunotes');
 
   const dataDir = argValue('--data-dir')
@@ -56,6 +69,6 @@ app.whenReady().then(() => {
   app.on('activate', () => {
     if (!win) win = createWindow({ width: 1420, height: 900 });
   });
-});
+}
 
 app.on('window-all-closed', () => { app.quit(); });

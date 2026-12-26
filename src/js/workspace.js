@@ -3,12 +3,10 @@
  */
 
 import { newId } from './ids.js';
+import { mapWikiLinks, noteText } from './markdown.js';
 
 const UNDO_MAX = 50;
-const LINK_RE = /\[\[([^\[\]\n]{1,80})\]\]/g;
 const TAG_RE = /(^|\s)#([0-9A-Za-z_\u4e00-\u9fa5-]{1,30})/g;
-// ![[xxx.png]] 是图片，不是笔记链接
-const IMAGE_NAME = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i;
 
 export class Workspace {
   constructor(state, notes) {
@@ -92,7 +90,7 @@ export class Workspace {
 
   tags(note) {
     const out = [];
-    const text = note ? note.content : '';
+    const text = noteText(note?.content, false);
     TAG_RE.lastIndex = 0;
     let m = TAG_RE.exec(text);
     while (m) {
@@ -128,11 +126,11 @@ export class Workspace {
     return name;
   }
 
-  createNote({ title, content = '', gid, color } = {}) {
+  createNote({ title, content = '', gid, color, jumpTo, restoreId } = {}) {
     const graphId = gid || this.graphId;
     const palette = ['#fb464c', '#e9973f', '#e0de71', '#44cf6e', '#53dfdd', '#a882ff'];
     const note = {
-      id: newId('n'),
+      id: restoreId && !this.note(restoreId) ? restoreId : newId('n'),
       title: title || this.uniqueTitle('新笔记', graphId),
       content,
       color: color !== undefined ? color : palette[this.notesOf(graphId).length % palette.length],
@@ -141,6 +139,7 @@ export class Workspace {
       graph: graphId,
       links: [],
       hideBody: true,     // 新建笔记默认折叠（只显示标题条）
+      jumpTo: jumpTo || '',
     };
     this.notes[note.id] = note;
     this.markDirty(note.id);
@@ -178,16 +177,69 @@ export class Workspace {
     note.title = next;
     note.updated = Date.now();
     if (old) {
-      const needle = `[[${old}]]`;
       for (const other of this.notesOf(note.graph)) {
         if (other.id === id) continue;
-        if (!other.content.includes(needle)) continue;
-        other.content = other.content.split(needle).join(`[[${next}]]`);
-        other.updated = Date.now();
+        const updated = mapWikiLinks(other.content, (name, original) =>
+          name === old ? `[[${next}]]` : original);
+        this.updateLinkedText(other, updated);
       }
     }
     this.markDirty(id);
     return true;
+  }
+
+  updateLinkedText(note, content) {
+    if (note.content === content) return;
+    note.content = content;
+    note.updated = Date.now();
+    // 画布历史只能回滚这一步实际改过且之后未被编辑的正文。
+    const step = this.undoStack.at(-1);
+    if (step) step.edits.set(note.id, content);
+    this.markDirty(note.id);
+  }
+
+  disconnect(srcId, dstId) {
+    const src = this.note(srcId);
+    if (!src) return;
+    this.removeLink(srcId, dstId);
+    this.clearSides(srcId, dstId);
+    const content = mapWikiLinks(src.content, (title, original) =>
+      this.findTitle(title, src.graph)?.id === dstId ? title : original);
+    this.updateLinkedText(src, content);
+  }
+
+  /** 画框：总是画在所有卡片下面 */
+  frames() {
+    const g = this.graph();
+    return (g && g.frames) || [];
+  }
+
+  addFrame(x, y, w = 320, h = 200) {
+    const g = this.graph();
+    if (!g) return null;
+    g.frames = g.frames || [];
+    const f = {
+      id: newId('fr'), x: Math.round(x), y: Math.round(y),
+      w: Math.round(w), h: Math.round(h),
+      border: '#5a5a5a', fill: 'rgba(255,255,255,0.03)',
+    };
+    g.frames.push(f);
+    this.markDirty(null);
+    return f;
+  }
+
+  setFrame(id, patch) {
+    const f = this.frames().find((x) => x.id === id);
+    if (!f) return;
+    Object.assign(f, patch);
+    this.markDirty(null);
+  }
+
+  removeFrame(id) {
+    const g = this.graph();
+    if (!g) return;
+    g.frames = (g.frames || []).filter((f) => f.id !== id);
+    this.markDirty(null);
   }
 
   addLink(srcId, dstId, style = {}) {
@@ -206,6 +258,8 @@ export class Workspace {
         id: dstId,
         shape: style.shape === 'curve' ? 'curve' : 'line',
         arrow: ['solid', 'hollow', 'none'].includes(style.arrow) ? style.arrow : 'solid',
+        width: style.width || 4,
+        arrowSize: style.arrowSize || 14,
       });
     }
     src.updated = Date.now();
@@ -347,7 +401,7 @@ export class Workspace {
 
   // ---------------------------------------------------------------- 快照
   snapshot() {
-    return JSON.stringify({ state: this.state, notes: this.notes });
+    return { json: JSON.stringify({ state: this.state, notes: this.notes }), edits: new Map() };
   }
 
   pushUndo() {
@@ -356,8 +410,18 @@ export class Workspace {
     this.redoStack.length = 0;
   }
 
-  restore(json) {
-    const data = JSON.parse(json);
+  restore(step, inverse) {
+    const data = JSON.parse(step.json);
+    for (const note of Object.values(data.notes)) {
+      const current = this.note(note.id);
+      if (!current) continue;
+      if (step.edits.get(note.id) === current.content) {
+        inverse.edits.set(note.id, note.content);
+      } else {
+        note.content = current.content;
+        note.updated = Math.max(note.updated, current.updated);
+      }
+    }
     this.state = data.state;
     this.notes = data.notes;
   }
@@ -365,7 +429,7 @@ export class Workspace {
   undo() {
     if (!this.undoStack.length) return false;
     this.redoStack.push(this.snapshot());
-    this.restore(this.undoStack.pop());
+    this.restore(this.undoStack.pop(), this.redoStack.at(-1));
     this.markDirty(null);
     return true;
   }
@@ -373,7 +437,7 @@ export class Workspace {
   redo() {
     if (!this.redoStack.length) return false;
     this.undoStack.push(this.snapshot());
-    this.restore(this.redoStack.pop());
+    this.restore(this.redoStack.pop(), this.undoStack.at(-1));
     this.markDirty(null);
     return true;
   }
@@ -384,16 +448,10 @@ export class Workspace {
 }
 
 export function bodyTitles(content) {
-  const out = [];
   const seen = new Set();
-  const text = String(content || '');
-  LINK_RE.lastIndex = 0;
-  let m = LINK_RE.exec(text);
-  while (m) {
-    const title = m[1].trim();
-    // ![[图片.png]] 是嵌图，不算笔记链接
-    if (title && !IMAGE_NAME.test(title) && !seen.has(title)) { seen.add(title); out.push(title); }
-    m = LINK_RE.exec(text);
-  }
-  return out;
+  mapWikiLinks(content, (title, original) => {
+    if (title) seen.add(title);
+    return original;
+  });
+  return [...seen];
 }

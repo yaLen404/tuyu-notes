@@ -41,11 +41,12 @@ contextBridge.exposeInMainWorld('tuyu', {
     onWindowState: (fn) => ipcRenderer.on('win:state', (_e, v) => fn(v)),
     // 关窗口前主进程会来要一次"存盘"，存完再回话，避免最后一点状态丢掉
     onFlushRequest: (fn) => {
-      ipcRenderer.on('app:flush', async () => {
+      ipcRenderer.on('app:flush', async (_event, requestId) => {
+        let saved = false;
         try {
-          await fn();
-        } catch (_e) { /* ignore */ } finally {
-          ipcRenderer.send('app:flush-done');
+          saved = (await fn()) === true;
+        } finally {
+          ipcRenderer.send('app:flush-done', requestId, saved);
         }
       });
     },

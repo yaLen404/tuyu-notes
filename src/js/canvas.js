@@ -7,7 +7,7 @@
  */
 
 import * as G from './geometry.js';
-import { render as renderMarkdown, stripImageEmbeds } from './markdown.js';
+import { render as renderMarkdown, stripImageEmbeds, noteText } from './markdown.js';
 
 const HEADER_H = 32;
 const PAD = 12;
@@ -35,6 +35,7 @@ export class Canvas {
     this.root = dom.canvas;
     this.world = dom.world;
     this.cardsEl = dom.cards;
+    this.framesEl = dom.frames;
     this.edgeLayer = dom.edgeLayer;
     this.edgeHit = dom.edgeHitLayer;
     this.emptyEl = dom.empty;
@@ -48,6 +49,7 @@ export class Canvas {
     this.hover = null;
     this.selectedLink = null;   // {src, dst}
     this.multi = new Set();     // 多选：被一起选中的卡片 id
+    this.tool = 'pan';          // 左键工具：pan=拖动画布（默认）/ select=画框选取
     this.hoverLink = null;
     this.query = '';
     this.focusOnly = false;
@@ -115,7 +117,7 @@ export class Canvas {
   visible(note) {
     if (!this.records.has(note.id)) return false;
     const q = this.query.trim().toLowerCase();
-    if (q && !(note.title + '\n' + note.content).toLowerCase().includes(q)) return false;
+    if (q && !(note.title + '\n' + noteText(note.content)).toLowerCase().includes(q)) return false;
     if (this.focusOnly && this.selected && note.id !== this.selected) {
       return this.neighbours(this.selected).has(note.id);
     }
@@ -205,10 +207,15 @@ export class Canvas {
     const g = this.ws.graph();
     this.zoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, g.zoom || 1));
     this.cam = Array.isArray(g.cam) ? [g.cam[0] || 0, g.cam[1] || 0] : [0, 0];
-    this.selected = this.ws.note(this.ws.state.selected) ? this.ws.state.selected : null;
+    this.multi.clear();
+    this.selectedFrame = null;
+    this._drag = null;
+    this.hideMarquee();
+    this.hooks.onLinkSelect?.(null);
+    this.selected = this.ws.note(this.ws.state.selected)?.graph === g.id ? this.ws.state.selected : null;
     this.selectedLink = null;
-    this.query = '';
-    this.focusOnly = false;
+    this.query = this.ws.state.query || '';
+    this.focusOnly = Boolean(this.ws.state.focus);
     this._repairOnBuild = true;
     this.rebuild();
   }
@@ -273,7 +280,7 @@ export class Canvas {
     this._ctx.font = '400 14px "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
     const inner = w - PAD * 2;
     let lines = 0;
-    for (const plain of htmlLines(note.content)) {
+    for (const plain of htmlLines(noteText(note.content))) {
       const words = plain;
       let line = '';
       for (const ch of words) {
@@ -307,8 +314,42 @@ export class Canvas {
   }
 
   // ---------------------------------------------------------------- 渲染
+  /** 画框层：永远在所有卡片下面 */
+  renderFrames() {
+    if (!this.framesEl) return;
+    const list = this.ws.frames ? this.ws.frames() : [];
+    this.framesEl.innerHTML = list.map((f) => {
+      const sel = f.id === this.selectedFrame ? ' selected' : '';
+      return `<div class="frame${sel}" data-frame="${f.id}"
+        style="left:${f.x}px;top:${f.y}px;width:${f.w}px;height:${f.h}px;border-color:${f.border};background:${f.fill}">
+        <div class="frame-handle" data-corner="se"></div>
+      </div>`;
+    }).join('');
+  }
+
+  /** 选中画框：卡片和连线都取消（互斥） */
+  selectFrame(id) {
+    this.clearSelection();
+    this.selectedFrame = id;
+    this.renderFrames();
+  }
+
+  frameById(id) {
+    return (this.ws.frames ? this.ws.frames() : []).find((f) => f.id === id) || null;
+  }
+
+  frameAt(clientX, clientY) {
+    const [lx, ly] = this.localPoint({ clientX, clientY });
+    const [wx, wy] = this.toWorld(lx, ly);
+    const list = (this.ws.frames ? this.ws.frames() : []).slice().reverse();
+    for (const f of list) {
+      if (wx >= f.x && wx <= f.x + f.w && wy >= f.y && wy <= f.y + f.h) return f;
+    }
+    return null;
+  }
+
   render() {
-    // 折叠卡无论历史高度是多少，一律收成标题条（新建/命名后不会再出现"高高的空盒子"）
+    this.renderFrames();
     for (const rec of this.records.values()) {
       if (rec.note && rec.note.hideBody && rec.h > 40) rec.h = 40;
     }
@@ -335,6 +376,14 @@ export class Canvas {
       `left:${rec.x}px`, `top:${rec.y}px`, `width:${rec.w}px`, `height:${rec.h}px`,
       note.color ? `--c:${note.color}` : '',
     ].filter(Boolean).join(';');
+    // 跳转按钮节点：一个圆角按钮，点了就切到目标图
+    if (note.jumpTo) {
+      const g = this.ws.graphs().find((x) => x.id === note.jumpTo);
+      const label = escapeHtml((g && g.name) || '图已删除');
+      return `<div class="card jump${note.id === this.selected ? ' selected' : ''}" data-id="${note.id}" style="${style}">
+        <div class="card-inner"><span class="jump-pill">⤴ ${label}</span></div>
+      </div>`;
+    }
     const body = renderMarkdown(stripImageEmbeds(note.content), exists);
     return `<div class="${cls.join(' ')}" data-id="${note.id}" style="${style}">
       <div class="card-inner">
@@ -350,7 +399,7 @@ export class Canvas {
 
   renderEmpty() {
     if (!this.emptyEl) return;
-    if (this.records.size === 0 && !this.query) {
+    if (this.records.size === 0 && !this.ws.frames().length && !this.query) {
       this.emptyEl.hidden = false;
     } else {
       this.emptyEl.hidden = true;
@@ -363,7 +412,7 @@ export class Canvas {
     for (const [id, rec] of this.records) {
       if (!this.visible(rec.note)) continue;
       for (const [dst, link] of this.ws.outgoing(rec.note)) {
-        if (!this.records.has(dst)) continue;
+        if (!this.records.has(dst) || !this.visible(this.records.get(dst).note)) continue;
         out.push({ src: id, dst, link });
       }
     }
@@ -397,7 +446,7 @@ export class Canvas {
       const arrowSize = Math.max(4, Math.min(40, Number(link.arrowSize) || 14));
       const markerId = link.arrow === 'none' ? ''
         : ` marker-end="url(#${this.ensureMarker(sel ? 'sel' : 'normal', arrowSize)})"`;
-      const strokeAttr = width !== 4 ? ` stroke-width="${width}"` : '';
+      const strokeAttr = ` stroke-width="${width}"`;
       // 选中这条线时，把两端真正落在哪个"接口"画出来（换边时一眼能看见）
       if (sel) {
         [path.start, path.end].forEach((p, ei) => {
@@ -461,9 +510,32 @@ export class Canvas {
   }
 
   // ---------------------------------------------------------------- 选择
+  // 仅允许操作当前图实际可见的卡片，防止搜索或切图后误删。
+  selectedIds() {
+    const ids = this.multi.size ? [...this.multi] : [this.selected];
+    return ids.filter(id => {
+      const note = this.ws.note(id);
+      return note && note.graph === this.ws.graphId && this.visible(note);
+    });
+  }
+
+  selectGroup(ids) {
+    if (this.selectedFrame) { this.selectedFrame = null; this.renderFrames(); }
+    this.multi = new Set(ids);
+    this.selected = ids.at(-1) || null;
+    this.ws.graph().selected = this.ws.state.selected = this.selected;
+    this.selectedLink = null;
+    this.hooks.onLinkSelect?.(null);
+    this.ws.markDirty(null);
+    this.paintSelection();
+    this.hooks.onSelect?.(this.selected);
+    this.hooks.onView?.();
+  }
+
   select(id, { scroll = false } = {}) {
+    if (this.selectedFrame) { this.selectedFrame = null; this.renderFrames(); }
     if (this.multi.size) { this.multi.clear(); }
-    if (this.selected === id) { this.paintSelection(); return; }
+    if (this.selected === id && !this.selectedLink) { this.paintSelection(); return; }
     const hadLink = Boolean(this.selectedLink);
     this.selected = id;
     this.selectedLink = null;
@@ -483,6 +555,7 @@ export class Canvas {
     this.selected = null;
     this.selectedLink = null;
     this.hoverLink = null;
+    this.hooks.onLinkSelect?.(null);
     const g = this.ws.graph();
     if (g) g.selected = null;
     this.ws.state.selected = null;
@@ -770,7 +843,43 @@ export class Canvas {
 
   onPointerDown(e) {
     if (e.button === 2) return;
+    if (e.button === 1) {
+      // 中键：平移画布（左键已经改成画框多选）
+      e.preventDefault();
+      this._drag = {
+        kind: 'pan', startX: e.clientX, startY: e.clientY,
+        camX: this.cam[0], camY: this.cam[1], moved: false,
+      };
+      this.root.classList.add('panning');
+      this._capture(e);
+      return;
+    }
     const t = e.target;
+    // 画框：按住右下角改大小，按住框体移动（它在卡片下面，先判它）
+    const frameHandle = t.closest && t.closest('.frame-handle');
+    const frameEl = t.closest && t.closest('.frame');
+    if (frameHandle && frameEl) {
+      const f = this.frameById(frameEl.dataset.frame);
+      if (f) {
+        e.preventDefault();
+        this.selectFrame(f.id);
+        this.root.focus();
+        this._drag = { kind: 'frameResize', id: f.id, startX: e.clientX, startY: e.clientY, fw: f.w, fh: f.h, moved: false };
+        this._capture(e);
+        return;
+      }
+    }
+    if (frameEl) {
+      const f = this.frameById(frameEl.dataset.frame);
+      if (f) {
+        e.preventDefault();
+        this.selectFrame(f.id);
+        this.root.focus();
+        this._drag = { kind: 'frameMove', id: f.id, startX: e.clientX, startY: e.clientY, fx: f.x, fy: f.y, moved: false };
+        this._capture(e);
+        return;
+      }
+    }
     // 画布上浮着的控件（缩放条 / 左下工具条 / 卡片工具条）自己处理点击；
     // 以前这里会把它们当成"空白处按下"，接着 setPointerCapture 抢走指针，
     // 结果按钮的 click 永远不来 —— 表现就是"缩放条点了没反应"。
@@ -833,6 +942,8 @@ export class Canvas {
       return;
     }
     if (hit) {
+      this.multi.clear();
+      if (this.selectedFrame) { this.selectedFrame = null; this.renderFrames(); }
       // 线和卡片不能同时选中
       if (this.selected !== null) {
         this.selected = null;
@@ -855,7 +966,7 @@ export class Canvas {
       const id = cardEl.dataset.id;
       // 自己识别双击（pointerdown 里 preventDefault 之后，浏览器不一定再发 dblclick）
       const now = Date.now();
-      if (this._lastTap && this._lastTap.id === id && now - this._lastTap.t < 350) {
+      if (!e.ctrlKey && !e.metaKey && !e.shiftKey && this._lastTap && this._lastTap.id === id && now - this._lastTap.t < 350) {
         this._lastTap = null;
         this.select(id);
         this.fitWidthToTitle(id);
@@ -865,14 +976,12 @@ export class Canvas {
       }
       this._lastTap = { id, t: now };
       if (e.ctrlKey || e.metaKey || e.shiftKey) {
-        // 第一次加选时，把当前选中的那张也带上，形成真正的"多选组"
-        if (!this.multi.size && this.selected && this.selected !== id) this.multi.add(this.selected);
-        if (this.multi.has(id) && this.multi.size > 1) this.multi.delete(id);
-        else this.multi.add(id);
-        if (this.multi.size) this.selected = id;   // 让右栏跟着显示最后点的那张
-        this.paintSelection();
-        if (this.hooks.onSelect) this.hooks.onSelect(this.selected);
-        if (this.hooks.onView) this.hooks.onView();   // 让工具条按多选状态重新定位/隐藏
+        this.root.focus();
+        this._lastTap = null;
+        const group = new Set(this.selectedIds());
+        if (group.has(id)) group.delete(id);
+        else group.add(id);
+        this.selectGroup([...group]);
         e.preventDefault();
         return;
       }
@@ -896,12 +1005,25 @@ export class Canvas {
       e.preventDefault();
       return;
     }
-    // 空白：平移；没拖动就当成"点空白"，松手时取消选中
+    // 点到空白：画框的选中也一起清掉
+    if (this.selectedFrame) { this.selectedFrame = null; this.renderFrames(); }
+    // 空白处左键：按当前工具决定是"画框选取"还是"拖动画布"
+    if (this.tool === 'pan') {
+      this._drag = {
+        kind: 'pan', startX: e.clientX, startY: e.clientY,
+        camX: this.cam[0], camY: this.cam[1], moved: false,
+      };
+      this.root.classList.add('panning');
+      this._capture(e);
+      this.root.focus();
+      e.preventDefault();
+      return;
+    }
     this._drag = {
-      kind: 'pan', startX: e.clientX, startY: e.clientY,
-      camX: this.cam[0], camY: this.cam[1], moved: false,
+      kind: 'marquee', startX: e.clientX, startY: e.clientY, moved: false,
+      additive: e.shiftKey || e.ctrlKey || e.metaKey,
+      base: new Set(this.selectedIds()),
     };
-    this.root.classList.add('panning');
     this._capture(e);
     this.root.focus();
     e.preventDefault();
@@ -910,6 +1032,44 @@ export class Canvas {
   onPointerMove(e) {
     if (!this._drag) return;
     const d = this._drag;
+    if (d.kind === 'frameMove' || d.kind === 'frameResize') {
+      const f = this.frameById(d.id);
+      if (!f) return;
+      const dx = (e.clientX - d.startX) / this.zoom;
+      const dy = (e.clientY - d.startY) / this.zoom;
+      if (!d.moved && Math.abs(dx) + Math.abs(dy) <= 1) return;
+      if (!d.moved) this.hooks.onBeforeChange?.();
+      d.moved = true;
+      if (d.kind === 'frameMove') {
+        this.ws.setFrame(d.id, { x: Math.round(d.fx + dx), y: Math.round(d.fy + dy) });
+      } else {
+        this.ws.setFrame(d.id, {
+          w: Math.max(80, Math.round(d.fw + dx)),
+          h: Math.max(60, Math.round(d.fh + dy)),
+        });
+      }
+      this.renderFrames();
+      return;
+    }
+    if (d.kind === 'marquee') {
+      const r = this.canvasRect;
+      const x1 = Math.min(d.startX, e.clientX) - r.left;
+      const y1 = Math.min(d.startY, e.clientY) - r.top;
+      const x2 = Math.max(d.startX, e.clientX) - r.left;
+      const y2 = Math.max(d.startY, e.clientY) - r.top;
+      if (Math.abs(e.clientX - d.startX) > 3 || Math.abs(e.clientY - d.startY) > 3) d.moved = true;
+      this.showMarquee(x1, y1, x2 - x1, y2 - y1);
+      const hits = new Set();
+      for (const [id, rec] of this.records) {
+        if (!this.visible(rec.note)) continue;
+        const sr = this.screenRectOf(id);
+        if (!sr) continue;
+        if (sr.x < x2 && sr.x + sr.w > x1 && sr.y < y2 && sr.y + sr.h > y1) hits.add(id);
+      }
+      this.multi = new Set([...(d.additive ? d.base : []), ...hits]);
+      this.paintSelection();
+      return;
+    }
     if (d.kind === 'pan') {
       if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 3) d.moved = true;
       this.cam[0] = d.camX + (e.clientX - d.startX) / this.zoom;
@@ -1018,16 +1178,32 @@ export class Canvas {
     this.hidePreviewLine();
     this.hideTargetPort();
     if (!d) return;
+    if (d.kind === 'marquee') {
+      this.hideMarquee();
+      if (!d.moved) this.clearSelection();
+      else this.selectGroup([...this.multi]);
+      return;
+    }
     if (d.kind === 'pan') {
       this.persistView();
       // 只点不拖：把选中取消掉（拖动平移时保留选中）
       if (!d.moved) this.clearSelection();
     }
+    // 跳转按钮节点：点一下（不拖）就切到目标图
+    if (d.kind === 'move' && !d.moved) {
+      const jn = this.ws.note(d.id);
+      if (jn && jn.jumpTo) {
+        this.select(d.id);
+        if (this.hooks.onJumpGraph) this.hooks.onJumpGraph(jn.jumpTo);
+        return;
+      }
+    }
     // 多选状态下"点一下不拖"某张卡片 → 收成只选这一张
     if (d.kind === 'move' && !d.moved && this.multi.size && this.multi.has(d.id)) {
       this.multi.clear();
       this.selected = d.id;
-      this.ws.state.selected = d.id;
+      this.ws.graph().selected = this.ws.state.selected = d.id;
+      this.ws.markDirty(null);
       this.paintSelection();
       if (this.hooks.onSelect) this.hooks.onSelect(d.id);
       if (this.hooks.onView) this.hooks.onView();
@@ -1144,6 +1320,12 @@ export class Canvas {
     if (card) {
       this.markContextCard(card.dataset.id);
       if (this.hooks.onContext) this.hooks.onContext('node', card.dataset.id, e.clientX, e.clientY);
+      return;
+    }
+    const frameEl = e.target.closest('.frame');
+    if (frameEl) {
+      this.selectFrame(frameEl.dataset.frame);
+      if (this.hooks.onContext) this.hooks.onContext('frame', frameEl.dataset.frame, e.clientX, e.clientY);
       return;
     }
     const hit = e.target.closest('path.hit');
@@ -1268,6 +1450,24 @@ export class Canvas {
   showEdgesAfterConnect() {
     this.edgeLayer.style.opacity = '';
     this.edgeHit.style.display = '';
+  }
+
+  showMarquee(x, y, w, h) {
+    if (!this._marqueeEl) {
+      this._marqueeEl = document.createElement('div');
+      this._marqueeEl.className = 'marquee';
+      this.root.appendChild(this._marqueeEl);
+    }
+    const el = this._marqueeEl;
+    el.style.display = 'block';
+    el.style.left = x + 'px';
+    el.style.top = y + 'px';
+    el.style.width = Math.max(1, w) + 'px';
+    el.style.height = Math.max(1, h) + 'px';
+  }
+
+  hideMarquee() {
+    if (this._marqueeEl) this._marqueeEl.style.display = 'none';
   }
 
   screenRectOf(id) {

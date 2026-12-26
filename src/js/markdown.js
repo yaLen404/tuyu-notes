@@ -4,6 +4,7 @@
  * 任务清单、表格、分隔线，以及本程序特有的 `[[双向链接]]` 与 `#标签`。
  */
 
+import { INK_LINE, inkLine, inkSvg, readInk } from './handwriting.js';
 import { fenceFor } from './code.js';
 
 /** 一行是不是代码围栏的结束行：至少和开始行一样长的反引号，后面只能有空白 */
@@ -206,6 +207,53 @@ const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
 const SPLIT_LINE = /^\s*<!--fyn-split:([^>]+)-->\s*$/;
 const EXPAND_LINE = /^\s*<!--fyn-expand:([^>]+)-->\s*$/;
 const SPLIT_TYPES = ['p', 'h1', 'h2', 'h3', 'bullet', 'num', 'task', 'quote', 'code', 'math', 'table', 'hr'];
+// 搜索和计数需要块内容，不能直接使用 URI 编码的存储字符串。
+export function noteText(content, includeCode = true) {
+  const text = String(content || '');
+  if (!text.includes('<!--fyn-') && includeCode) return text;
+  return parseBlocks(text)
+    .filter(b => includeCode || b.type !== 'code')
+    .map(b => b.inline || b.src || '').join('\n');
+}
+
+// 只替换正文里的双链。保留原始换行、代码、图片和未修改块的序列化格式。
+export function mapWikiLinks(content, visit) {
+  const raw = String(content || '');
+  if (!raw.includes('[[') && !raw.includes('<!--fyn-')) return raw;
+  const transform = text => text.replace(
+    /\\.|\x60+[^\x60\n]*\x60+|\$[^$\n]+\$|!\[\[[^\]\n]+\]\]|\[\[([^\[\]\n]{1,80})\]\]/g,
+    (match, title) => title && !isImageName(title.trim()) ? visit(title.trim(), match) : match,
+  );
+  let fence = 0;
+  let math = false;
+  return raw.split('\n').map(line => {
+    if (fence) {
+      if (isFenceClose(line, fence)) fence = 0;
+      return line;
+    }
+    if (math || line.trim().startsWith('$$')) {
+      math = !line.trim().endsWith('$$') || (!math && line.trim() === '$$');
+      return line;
+    }
+    const open = fenceOpen(line);
+    if (open) { fence = open.len; return line; }
+    const marker = SPLIT_LINE.exec(line) || EXPAND_LINE.exec(line);
+    if (!marker) return transform(line);
+    let data;
+    try { data = JSON.parse(decodeURIComponent(marker[1])); }
+    catch (_err) { return line; }
+    let changed = false;
+    for (const part of [data?.left, data?.right, data?.head, data?.body]) {
+      if (!part || ['code', 'math'].includes(part.type)) continue;
+      const key = part.type === 'table' ? 'src' : 'inline';
+      if (typeof part[key] !== 'string') continue;
+      const next = transform(part[key]);
+      if (part[key] !== next) { part[key] = next; changed = true; }
+    }
+    return changed ? line.replace(marker[1], encodeURIComponent(JSON.stringify(data))) : line;
+  }).join('\n');
+}
+
 function splitMarker(block) {
   const clean = (s) => {
     const side = s && typeof s === 'object' ? s : {};
@@ -303,6 +351,12 @@ export function renderBlocks(md, exists = () => true) {
       continue;
     }
 
+    const ink = readInk(line);
+    if (ink) {
+      out.push({ start, end: i + 1, html: inkSvg(ink) });
+      i += 1;
+      continue;
+    }
     const splitMatch = SPLIT_LINE.exec(line);
     if (splitMatch) {
       try {
@@ -466,7 +520,7 @@ export function renderBlocks(md, exists = () => true) {
     const para = [line.trim()];
     i += 1;
     while (i < n && lines[i].trim() &&
-           !HEADING.test(lines[i]) && !HR.test(lines[i]) && !QUOTE.test(lines[i]) &&
+           !INK_LINE.test(lines[i]) && !HEADING.test(lines[i]) && !HR.test(lines[i]) && !QUOTE.test(lines[i]) &&
            !BULLET.test(lines[i]) && !ORDERED.test(lines[i]) && !TASK.test(lines[i]) &&
            !lines[i].trim().startsWith('```')) {
       para.push(lines[i].trim());
@@ -486,6 +540,11 @@ export function render(md, exists = () => true) {
 export function plainLines(md, limit = 12) {
   const out = [];
   for (const raw of String(md == null ? '' : md).replace(/\r\n?/g, '\n').split('\n')) {
+    if (INK_LINE.test(raw)) {
+      out.push('[手写块]');
+      if (out.length >= limit) break;
+      continue;
+    }
     const splitMatch = SPLIT_LINE.exec(raw);
     if (splitMatch) {
       try {
@@ -624,6 +683,12 @@ export function parseBlocks(md) {
       continue;
     }
 
+    const ink = readInk(line);
+    if (ink) {
+      out.push({ start, end: i + 1, type: 'handwriting', ...ink });
+      i += 1;
+      continue;
+    }
     const splitMatch = SPLIT_LINE.exec(line);
     if (splitMatch) {
       try {
@@ -735,7 +800,7 @@ export function parseBlocks(md) {
     const para = [keepLeft(line)];
     i += 1;
     while (i < n && lines[i].trim()
-           && !HEADING.test(lines[i]) && !HR.test(lines[i]) && !QUOTE.test(lines[i])
+           && !INK_LINE.test(lines[i]) && !HEADING.test(lines[i]) && !HR.test(lines[i]) && !QUOTE.test(lines[i])
            && !BULLET.test(lines[i]) && !ORDERED.test(lines[i]) && !TASK.test(lines[i])
            && !lines[i].trim().startsWith('```') && !lines[i].trim().startsWith('$$')
            && !(lines[i].includes('|') && i + 1 < n && TABLE_SEP.test(lines[i + 1]))) {
@@ -759,6 +824,7 @@ export function blockToLines(block) {
   switch (block.type) {
     // 空块加了字就变成普通段落（空块本身不占源码行）
     case 'empty': return block.inline ? String(block.inline).split('\n').map(escapeOrderedStart) : [];
+    case 'handwriting': return [inkLine(block)];
     case 'hr': return ['---'];
     case 'code': {
       // 代码里本身出现 ``` 行时，围栏要更长，否则存回去会把代码截断
@@ -790,6 +856,7 @@ export function blockToHtml(block, exists = () => true) {
       const right = block.right && (block.right.inline || block.right.src) ? String(block.right.inline || block.right.src) : '';
       return '<div class="split-card-preview"><div>' + inline(left, exists) + '</div><i></i><div>' + inline(right, exists) + '</div></div>';
     }
+    case 'handwriting': return inkSvg(block);
     case 'hr': return '<hr>';
     case 'code': return '<pre><code>' + escapeHtml(block.src || '') + '</code></pre>';
     case 'math': {

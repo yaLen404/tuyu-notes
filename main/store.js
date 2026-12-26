@@ -39,11 +39,11 @@ function legacyDefaultDataDir() {
   return path.join(base, 'ForYouNotes', 'data');
 }
 
-function readJson(file, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (_err) {
-    return fallback;
+function readText(file) {
+  try { return fs.readFileSync(file, 'utf8'); }
+  catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
   }
 }
 
@@ -55,6 +55,9 @@ class Store {
     // 图片统一放在整个笔记库下的 image 目录（界面里不显示这个路径）
     this.imageDir = path.join(this.dataDir, 'image');
     this.statePath = path.join(this.dataDir, 'app.json');
+    this._known = new Map();
+    this._stateText = null;
+    this._unreadable = [];
     this._lastSig = '';
     this._lastTs = 0;
   }
@@ -68,17 +71,26 @@ class Store {
   // ---------------------------------------------------------------- 读
   load() {
     this.ensureDirs();
-    const state = readJson(this.statePath, null) || {};
+    this._stateText = readText(this.statePath);
+    const state = this._stateText === null ? {} : JSON.parse(this._stateText);
     const notes = {};
-    if (fs.existsSync(this.notesDir)) {
-      for (const name of fs.readdirSync(this.notesDir)) {
-        if (!name.endsWith('.json')) continue;
-        const data = readJson(path.join(this.notesDir, name), null);
-        if (data && data.id) notes[data.id] = normalizeNote(data);
+    this._known.clear();
+    this._unreadable = [];
+    for (const name of fs.readdirSync(this.notesDir)) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const raw = readText(path.join(this.notesDir, name));
+        const data = JSON.parse(raw);
+        if (!data?.id || data.id + '.json' !== name) throw new Error('笔记文件名与 ID 不符');
+        notes[data.id] = normalizeNote(data);
+        this._known.set(name, raw);
+      } catch (_err) {
+        // 未读入的文件不属于本次编辑，不能从缺失的记录推断用户要删除它。
+        this._unreadable.push(name);
       }
     }
     const normalized = normalizeState(state, notes);
-    return { state: normalized, notes };
+    return { state: normalized, notes, unreadable: [...this._unreadable] };
   }
 
   // ---------------------------------------------------------------- 写
@@ -91,33 +103,46 @@ class Store {
 
   saveNote(note) {
     this.ensureDirs();
-    this._atomicWrite(path.join(this.notesDir, note.id + '.json'),
-      JSON.stringify(note, null, 2));
+    const name = note.id + '.json';
+    const text = JSON.stringify(note, null, 2);
+    this._atomicWrite(path.join(this.notesDir, name), text);
+    this._known.set(name, text);
   }
 
   saveState(state) {
     this.ensureDirs();
-    this._atomicWrite(this.statePath, JSON.stringify(state, null, 2));
+    const text = JSON.stringify(state, null, 2);
+    this._atomicWrite(this.statePath, text);
+    this._stateText = text;
   }
 
-  /** 整库写盘；顺手清掉已经不在内存里的笔记文件 */
+  // 只删除本实例成功读取过的文件。先检查完整批次，避免旧窗口部分覆盖新内容。
   saveAll(state, notes) {
     this.ensureDirs();
-    const live = new Set();
-    for (const note of Object.values(notes)) {
-      this.saveNote(note);
-      live.add(note.id + '.json');
+    const live = new Map(Object.values(notes).map(n => [n.id + '.json', n]));
+    if (readText(this.statePath) !== this._stateText) {
+      throw new Error('工作区已被其他程序修改，已停止覆盖。请先备份当前内容。');
     }
-    for (const name of fs.readdirSync(this.notesDir)) {
-      if (name.endsWith('.json') && !live.has(name)) {
-        try { fs.unlinkSync(path.join(this.notesDir, name)); } catch (_e) { /* ignore */ }
+    for (const name of new Set([...this._known.keys(), ...live.keys()])) {
+      const file = path.join(this.notesDir, name);
+      if (readText(file) !== (this._known.get(name) ?? null)) {
+        throw new Error('笔记文件已在外部更改，已停止覆盖：' + name);
       }
     }
+    for (const [name, note] of live) {
+      if (JSON.stringify(note, null, 2) !== this._known.get(name)) this.saveNote(note);
+    }
     this.saveState(state);
+    for (const name of this._known.keys()) {
+      if (live.has(name)) continue;
+      fs.unlinkSync(path.join(this.notesDir, name));
+      this._known.delete(name);
+    }
   }
 
   deleteNoteFile(id) {
-    try { fs.unlinkSync(path.join(this.notesDir, id + '.json')); } catch (_e) { /* ignore */ }
+    fs.unlinkSync(path.join(this.notesDir, id + '.json'));
+    this._known.delete(id + '.json');
   }
 
   // ---------------------------------------------------------------- 图片
@@ -151,10 +176,19 @@ class Store {
 
   /** 清掉没有被任何笔记引用的图片；返回 { removed, kept } */
   pruneImages(notes) {
+    if (this._unreadable.length || fs.readdirSync(this.notesDir).some(name =>
+      name.endsWith('.json') && !this._known.has(name))) {
+      throw new Error('有笔记未加载，已取消图片清理');
+    }
     const used = new Set();
     for (const note of Object.values(notes || {})) {
-      const text = String((note && note.content) || '');
-      for (const m of text.matchAll(/!\[\[([^\[\]\n]{1,200})\]\]|!\[[^\]\n]*\]\(([^)\n]{1,300})\)/g)) {
+      const text = String(note?.content || '').replace(/<!--fyn-(?:split|expand):([^>]+)-->/g, (_, raw) => {
+        // 中线块和展开块存的是 URI 编码的 JSON，必须先还原引用。
+        const data = JSON.parse(decodeURIComponent(raw));
+        return [data.left, data.right, data.head, data.body]
+          .flatMap(part => [part?.inline, part?.src]).join('\n');
+      });
+      for (const m of text.matchAll(/!\[\[([^\[\]\n]{1,200})\]\]|!\[[^\]\n]*\]\(([^)\n]{1,400})\)/g)) {
         const raw = (m[1] || m[2] || '').trim();
         const base = raw.split(/[\\/]/).pop();
         if (base) used.add(base);
@@ -231,7 +265,7 @@ class Store {
     if (!fs.existsSync(legacyNotes)) return false;
     const hasOwn = fs.existsSync(this.notesDir) &&
       fs.readdirSync(this.notesDir).some((n) => n.endsWith('.json'));
-    if (hasOwn) return false;
+    if (hasOwn || fs.existsSync(this.statePath)) return false;
     this.ensureDirs();
     let copied = 0;
     for (const name of fs.readdirSync(legacyNotes)) {
@@ -283,7 +317,8 @@ function normalizeNote(data) {
     content: String(data.content || ''),
     color: typeof data.color === 'string' ? data.color : '',
     todo: Boolean(data.todo),
-    hideBody: Boolean(data.hideBody),     // 折叠正文：只显示标题
+    hideBody: Boolean(data.hideBody),
+    jumpTo: String(data.jumpTo || ''),   // 跳转按钮节点：目标图 id     // 折叠正文：只显示标题
     titleSize: Math.max(10, Math.min(24, Number(data.titleSize) || 14)),   // 卡片标题字号
     titleOffset: Math.max(-12, Math.min(12, Number(data.titleOffset) || 0)), // 标题上下微调(px)
     prevH: Math.max(0, Number(data.prevH) || 0),   // 折叠前的高度，展开时还原
@@ -308,6 +343,7 @@ function normalizeState(state, notes) {
     size: g.size && typeof g.size === 'object' ? g.size : {},
     sides: g.sides && typeof g.sides === 'object' ? g.sides : {},
     last_note: g.last_note || null,
+    frames: Array.isArray(g.frames) ? g.frames : [],
   }));
   if (!graphs.length) {
     graphs = [{

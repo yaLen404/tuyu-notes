@@ -4550,5 +4550,300 @@ await run('只选一块也能右键（选中不会被清掉）', async () => {
     }
   });
 
+  // 画布和保存回归测试。每组都使用新图，避免和示例笔记相互影响。
+  const pressDelete = () => {
+    canvasEl.focus();
+    canvasEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+  };
+  const addPair = () => {
+    f.newGraph();
+    const a = ws.createNote({ title: '甲' });
+    const b = ws.createNote({ title: '乙' });
+    ws.graph().pos = { [a.id]: [-180, 0], [b.id]: [30, 0] };
+    c.rebuild({ layout: false });
+    return [a, b];
+  };
+  await run('搜索后框选和删除只作用于可见卡片', async () => {
+    f.setViewMode('both');
+    f.setFocusOnly(false);
+    const [a, b] = addPair();
+    const search = $('#searchInput');
+    search.value = '甲';
+    search.dispatchEvent(new Event('input'));
+    if (c.tool !== 'select') $('#btnToolMode').click();
+    const r = c.canvasRect;
+    pointer(canvasEl, 'pointerdown', r.left + 8, r.top + 8);
+    pointer(window, 'pointermove', r.right - 8, r.bottom - 8);
+    pointer(window, 'pointerup', r.right - 8, r.bottom - 8);
+    if (c.multi.size !== 1 || !c.multi.has(a.id)) fail('选中了隐藏卡片');
+    pressDelete();
+    if (ws.note(a.id) || !ws.note(b.id) || cardOf(a.id) || f.pane.note?.id === a.id) fail('删除后状态不同步');
+    $('#btnToolMode').click();
+  });
+
+  await run('取消多选后高亮一致，切图不会误删上一张图', async () => {
+    const [a, b] = addPair();
+    f.selectNote(a.id);
+    const toggle = () => pointer(cardOf(b.id), 'pointerdown', ...center(cardOf(b.id)), { ctrlKey: true });
+    toggle();
+    toggle();
+    if (cardOf(b.id).classList.contains('selected') || c.selected !== a.id) fail('取消选择后仍有高亮');
+    toggle();
+    if (c.multi.size !== 2) fail('未建立多选');
+    f.newGraph();
+    pressDelete();
+    if (c.multi.size || !ws.note(a.id) || !ws.note(b.id)) fail('跨图误删');
+  });
+
+  await run('画框菜单可操作，跳转按钮进入目标图', async () => {
+    const target = ws.graph();
+    f.newGraph();
+    const menuAt = el => {
+      const [clientX, clientY] = center(el);
+      el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX, clientY }));
+    };
+    const choose = label => {
+      const item = [...document.querySelectorAll('#popover .item')].find(row => row.textContent === label);
+      if (!item) fail('缺少菜单项 ' + label);
+      item.click();
+    };
+    menuAt(canvasEl);
+    choose('添加画框');
+    if (!ws.frames().length || !$('.frame')) fail('画框未创建');
+    const [x, y] = center($('.frame'));
+    if (!document.elementFromPoint(x, y)?.closest('.frame')) fail('无法命中画框');
+    menuAt($('.frame'));
+    choose('删除画框');
+    if (ws.frames().length || $('.frame')) fail('画框未删除');
+    menuAt(canvasEl);
+    choose('添加跳转按钮…');
+    choose(target.name);
+    realClick($('.card.jump'));
+    if (ws.graphId !== target.id) fail('未跳转');
+  });
+
+  await run('剪切保留双向连线，重定向保留样式，断开正文链接可撤销', async () => {
+    const [a, b] = addPair();
+    const other = ws.createNote({ title: '丙' });
+    ws.addLink(a.id, b.id, { width: 7, arrowSize: 20, arrow: 'hollow', shape: 'curve' });
+    ws.addLink(b.id, a.id);
+    ws.setSides(a.id, b.id, { from: 'right', to: 'left' });
+    f.selectNote(a.id);
+    await f.cutCards(a.id);
+    if (ws.note(a.id) || f.pane.note?.id === a.id) fail('剪切后编辑器指向旧卡片');
+    f.pasteCards();
+    if (ws.linkCount() !== 2 || ws.getSides(a.id, b.id)?.from !== 'right') fail('粘贴丢失连线');
+    c.hooks.onLinkRepin({ src: a.id, dst: b.id }, 'to', other.id, 'top');
+    const link = ws.outgoing(ws.note(a.id)).get(other.id);
+    if (link?.shape !== 'curve' || link.arrow !== 'hollow' || link.width !== 7 || link.arrowSize !== 20) fail('重定向丢失样式');
+    ws.note(a.id).content = '[[丙]]';
+    f.selectNote(a.id);
+    f.removeLink({ src: a.id, dst: other.id });
+    await f.saveNow();
+    if (ws.outgoing(ws.note(a.id)).size || ws.note(a.id).content !== '丙') fail('正文自动重建了连线');
+    f.undo();
+    if (ws.note(a.id).content !== '[[丙]]') fail('撤销没有恢复双链');
+  });
+
+  await run('立即保存和快速新建保留标题，改色及画布撤销保留正文', async () => {
+    f.newGraph();
+    f.newNote();
+    const a = f.pane.note;
+    const title = $('#noteTitle');
+    title.value = '立即保存';
+    title.dispatchEvent(new Event('input'));
+    if (!(await f.saveNow()) || (await window.tuyu.load()).notes[a.id].title !== title.value) fail('标题没有落盘');
+    title.value = '快速切换';
+    title.dispatchEvent(new Event('input'));
+    f.newNote();
+    if (a.title !== '快速切换') fail('切换丢标题');
+    f.selectNote(a.id, true);
+    setBlockText($('#preview .blk-txt'), '第一次修改');
+    f.setCardColor('#123456');
+    if (!f.pane._history.length) fail('改色清空了正文撤销');
+    f.pane.focusBlock(0, 'end');
+    setBlockText($('#preview .blk-txt'), '第二次修改');
+    f.undo();
+    if (ws.note(a.id).content !== '第二次修改') fail('撤销颜色时回滚了正文');
+  });
+
+  await run('粘贴图片后立即切换，引用写回原笔记', async () => {
+    const [a, b] = addPair();
+    f.selectNote(a.id, true);
+    const file = new File([new Uint8Array([1])], 'test.png', { type: 'image/png' });
+    const task = f.pane.attachImage(file);
+    f.selectNote(b.id, true);
+    await task;
+    if (!a.content.includes('![[img-') || b.content) fail('图片插入错误的笔记');
+  });
+
+  const paper = () => $('#preview .ink-paper');
+  const dragPaper = (delta, pointerType = 'mouse', end = 'pointerup') => {
+    const handle = $('#preview .ink-extend');
+    const [x, y] = center(handle);
+    const dy = delta * paper().getBoundingClientRect().width / 1000;
+    pointer(handle, 'pointerdown', x, y, { pointerType });
+    pointer(handle, 'pointermove', x, y + dy / 2, { pointerType });
+    pointer(handle, 'pointermove', x, y + dy, { pointerType });
+    pointer(handle, end, x, y + dy, { pointerType });
+  };
+  const draw = (points, pointerType = 'pen') => {
+    const svg = paper();
+    const rect = svg.getBoundingClientRect();
+    const dispatch = (type, [x, y, pressure = .5]) => pointer(svg, type,
+      rect.left + rect.width * x, rect.top + rect.height * y, { pointerType, pressure: type === 'pointerup' ? 0 : pressure });
+    dispatch('pointerdown', points[0]);
+    for (const point of points.slice(1)) dispatch('pointermove', point);
+    dispatch('pointerup', points.at(-1));
+  };
+
+  await run('手写块：菜单插入、换色、笔宽、跨笔记和落盘', async () => {
+    const [a, b] = addPair();
+    a.content = '前文';
+    f.selectNote(a.id, true);
+    const pane = f.pane;
+    pane.openBlockContextMenu(0, 300, 200);
+    $('.blk-menu [data-act="type"]').click();
+    $('.blk-menu [data-type="handwriting"]').click();
+    if (!paper() || pane._blocks[0].inline !== '前文') fail('插入手写块覆盖了前文');
+    if (document.activeElement !== paper()) fail('焦点没有进入手写块');
+    $('[data-ink="color-1"]').click();
+    $('[data-ink="size-8"]').click();
+    draw([[.1, .2], [.2, .5], [.3, .2]]);
+    draw([[.6, .7]], 'touch');
+    const strokes = pane._blocks[1].strokes;
+    if (strokes.length !== 2 || strokes[0].color !== 1 || strokes[0].width !== 8
+      || strokes[1].points.length !== 2) fail('颜色、笔宽或触摸点没有写回');
+    if (pane.wordCount(a) !== '2') fail('笔迹计入字数');
+    const content = a.content;
+    if (!(await f.saveNow()) || (await window.tuyu.load()).notes[a.id].content !== content) fail('笔迹未保存');
+    f.selectNote(b.id);
+    f.selectNote(a.id);
+    if (paper()?.children.length !== 2 || a.content !== content) fail('切换后丢失笔迹');
+    const path = paper().firstElementChild.getAttribute('d');
+    const oldWidth = paper().getBoundingClientRect().width;
+    paper().parentElement.style.width = '75%';
+    if (!(paper().getBoundingClientRect().width < oldWidth)
+      || path !== paper().firstElementChild.getAttribute('d')) fail('缩放时笔迹坐标改变');
+    draw([[.5, .5]], 'mouse');
+    const [x, y] = pane._blocks[1].strokes[2].points;
+    if (Math.abs(x - 500) > 3 || Math.abs(y - 250) > 3) fail('缩放后落笔位置错误');
+  });
+
+  await run('手写块：逐笔撤销、重做、擦除、清空和回车续写', async () => {
+    const [a] = addPair();
+    f.selectNote(a.id, true);
+    const pane = f.pane;
+    pane.convertBlock(0, 'handwriting');
+    const press = (key, ctrlKey = false) => paper().dispatchEvent(
+      new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ctrlKey }));
+    if (pane._blocks.length !== 1) fail('空段落未原地转换');
+    draw([[.1, .2], [.9, .2]]);
+    draw([[.1, .8], [.9, .8]]);
+    press('z', true);
+    if (paper().children.length !== 1) fail('无法逐笔撤销');
+    press('y', true);
+    if (paper().children.length !== 2) fail('重做没有恢复笔迹');
+    $('[data-ink="eraser"]').click();
+    draw([[.5, .1], [.5, .4]]);
+    if (paper().children.length !== 1 || pane._blocks[0].strokes[0].points[1] < 390) fail('橡皮擦命中错误');
+    $('[data-ink="clear"]').click();
+    if (paper().children.length) fail('未清空手写块');
+    press('z', true);
+    if (paper().children.length !== 1) fail('清空没有被撤销');
+    press('Enter');
+    if (pane._blocks.length !== 2 || pane.currentIndex() !== 1) fail('回车未回到正文');
+    setBlockText(pane.editableEl(1), '后文');
+    pane.focusBlock(1, 'start');
+    pane.mergeUp();
+    if (paper().children.length !== 1 || pane._blocks[1].inline !== '后文') fail('退格吞掉笔迹或后文');
+    const copy = pane.blockText(0);
+    pane.pasteMarkdown(copy, 1);
+    if (preview.querySelectorAll('.ink-paper').length !== 2) fail('复制的笔迹未还原');
+    $('[data-ink="back"]').click();
+    if (pane._blocks[0].strokes.length || pane._blocks[2].strokes.length !== 1) fail('两份手写块互相影响');
+    draw([[.2, .3], [1.2, .3], [.6, .3]]);
+    const points = pane._blocks[0].strokes[0].points;
+    if (points.length !== 2) fail('笔尖离开纸面后产生了额外连线');
+  });
+
+  await run('手写块：加纸保持原比例，压感和橡皮指针随位置变化', async () => {
+    const [a, b] = addPair();
+    f.selectNote(a.id, true);
+    const pane = f.pane;
+    pane.convertBlock(0, 'handwriting');
+    const first = paper().getBoundingClientRect();
+    draw([[.1, .2, .1], [.6, .2, .9]], 'mouse');
+    const oldPath = paper().firstElementChild.getAttribute('d');
+    dragPaper(250);
+    const extended = paper().getBoundingClientRect();
+    if (Math.abs(extended.height - extended.width * .75) > 1 || extended.height <= first.height
+      || paper().firstElementChild.getAttribute('d') !== oldPath) fail('加纸改变原笔迹或比例');
+    pane.undoNote();
+    if (paper().viewBox.baseVal.height !== 500) fail('加纸未撤销');
+    pane.redoNote();
+    if (paper().viewBox.baseVal.height !== 750) fail('加纸未重做');
+    draw([[.2, .8, .1], [.8, .8, .9]]);
+    const [mouse, pen] = pane._blocks[0].strokes;
+    if (mouse.pressures || pen.pressures.join() !== '100,900' || Math.abs(pen.points[1] - 600) > 2) fail('采样错位或抬笔压力被重置');
+    const path = paper().lastElementChild;
+    const thin = path.getPointAtLength(0), thick = path.getPointAtLength(596);
+    if (Math.abs(thick.y - thin.y) < 2) fail('没有随压力增粗');
+    const d = path.getAttribute('d');
+    f.selectNote(b.id);
+    f.selectNote(a.id);
+    if (paper().viewBox.baseVal.height !== 750 || paper().lastElementChild.getAttribute('d') !== d) fail('重开后压感或高度变化');
+    $('[data-ink="eraser"]').click();
+    const cursor = $('.ink-eraser-cursor');
+    const r = paper().getBoundingClientRect();
+    const x = r.left + .5 * r.width, y = r.top + .8 * r.height;
+    pointer(paper(), 'pointermove', x, y);
+    const box = cursor.getBoundingClientRect();
+    if (cursor.hidden || box.width !== 16 || Math.abs(box.left + 8 - x) > 1 || Math.abs(box.top + 8 - y) > 1) fail('橡皮指针不可见或中心偏移');
+    pointer(paper(), 'pointerdown', x, y);
+    pointer(paper(), 'pointermove', x + 10, y);
+    if (cursor.hidden || Math.abs(cursor.getBoundingClientRect().left - box.left - 10) > 1) fail('擦除时指针未跟随');
+    pointer(paper(), 'pointerup', x + 10, y);
+    pointer(paper(), 'pointerleave', x + 10, y);
+    if (!cursor.hidden || paper().children.length !== 1) fail('未擦掉压感笔迹或指针残留');
+    pane.undoNote();
+    if (paper().lastElementChild.getAttribute('d') !== d) fail('撤销未还原压感');
+    dragPaper(250, 'pen');
+    if (paper().viewBox.baseVal.height !== 1000) fail('无法继续向下加纸');
+  });
+
+  await run('手写块：底边跟随拖动，取消不写回，回缩保留笔迹', async () => {
+    const [a, b] = addPair();
+    f.selectNote(a.id, true);
+    const pane = f.pane;
+    pane.convertBlock(0, 'handwriting');
+    const handle = $('#preview .ink-extend');
+    const before = a.content;
+    const height = () => paper().viewBox.baseVal.height;
+    const [x, y] = center(handle);
+    pointer(handle, 'pointerdown', x, y);
+    pointer(handle, 'pointermove', x + 30, y + 51);
+    if (Math.abs(center(handle)[1] - y - 51) > 1 || a.content !== before) fail('底边未跟手或提前保存');
+    handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    pointer(handle, 'pointerup', x, y + 51);
+    dragPaper(90, 'touch', 'pointercancel');
+    dragPaper(90, 'pen', 'lostpointercapture');
+    dragPaper(-100);
+    dragPaper(0);
+    if (height() !== 500 || a.content !== before) fail('取消、单击或上拉改变了初始纸张');
+    dragPaper(337, 'touch');
+    if (height() !== 837) fail('未按实际拖动距离加纸');
+    dragPaper(-77);
+    if (height() !== 760) fail('无法收回空白');
+    draw([[.3, .9], [.6, .9]]);
+    const stroke = pane._blocks[0].strokes[0];
+    dragPaper(-500);
+    const saved = height();
+    if (saved < stroke.points[1] || saved >= 760) fail('回缩裁掉笔迹或未收回空白');
+    f.selectNote(b.id);
+    f.selectNote(a.id);
+    if (height() !== saved || paper().children.length !== 1) fail('回缩后重新打开丢失高度或笔迹');
+  });
+
   return out;
 })();

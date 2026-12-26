@@ -1,8 +1,60 @@
 import test from 'node:test';
-import { stripImageEmbeds } from '../src/js/markdown.js';
+import { stripImageEmbeds, noteText, mapWikiLinks } from '../src/js/markdown.js';
 import assert from 'node:assert';
 
 import { render, inline, plainLines, escapeHtml, blockToLines, parseBlocks } from '../src/js/markdown.js';
+
+test('手写块：笔迹、独立点和空白画纸可往返，不影响搜索、双链和卡片', () => {
+  const strokes = [
+    { color: 1, width: 4, points: [10, 5, 25, 35, 1000, 500] },
+    { color: 0, width: 2, points: [0, 0] },
+  ];
+  const line = blockToLines({ type: 'handwriting', strokes })[0];
+  const empty = blockToLines({ type: 'handwriting', strokes: [] })[0];
+  const md = ['前文', line, empty, '[[后文]]'].join('\n');
+  const blocks = parseBlocks(md);
+  assert.deepEqual(blocks.map(b => b.type), ['p', 'handwriting', 'handwriting', 'p']);
+  assert.deepEqual(blocks[1].strokes, strokes);
+  assert.deepEqual(blocks[2].strokes, []);
+  assert.equal(blockToLines(blocks[1])[0], line);
+  assert.equal(noteText(md).replace(/\s/g, ''), '前文[[后文]]');
+  assert.equal(mapWikiLinks(md, () => '[[改名]]'), md.replace('后文', '改名'));
+  assert.deepEqual(plainLines(line), ['[手写块]']);
+  assert.match(render(md), /<svg class="ink-paper"/);
+  assert.equal((render(md).match(/<path /g) || []).length, 2);
+  assert.doesNotMatch(render(md), /fyn-ink/);
+});
+
+test('手写块：保留加纸高度和逐点压力，旧笔迹仍按原宽度渲染', () => {
+  const fixed = { color: 0, width: 4, points: [10, 20, 80, 20] };
+  const pen = { color: 1, width: 8, points: [10, 600, 80, 600], pressures: [0, 1000] };
+  const md = blockToLines({ type: 'handwriting', strokes: [fixed, pen], height: 750 })[0];
+  const [block] = parseBlocks(md);
+  assert.equal(block.height, 750);
+  assert.deepEqual(block.strokes, [fixed, pen]);
+  assert.equal(blockToLines(block)[0], md);
+  const html = render(md);
+  assert.match(html, /viewBox="0 0 1000 750"/);
+  assert.match(html, /stroke-width="4"/);
+  assert.match(html, /M10 601L80 607/);
+  assert.equal(noteText(md), '');
+  for (const pressures of [[200], [-1, 0], [1, 1001], [0, '900']]) {
+    const invalid = blockToLines({ ...block, strokes: [{ ...pen, pressures }] })[0];
+    assert.equal(parseBlocks(invalid)[0].type, 'p');
+  }
+});
+
+test('手写块：非法数据回退成普通文字，代码围栏内保持原样', () => {
+  for (const payload of ['[null]', '[{"color":0,"width":4,"points":[1]}]',
+    '[{"color":0,"width":2,"points":[-1,501]}]', '[{"color":"red","points":[1,2],"width":2}]']) {
+    const line = '<!--fyn-ink:' + payload + '-->';
+    assert.equal(parseBlocks(line)[0].inline, line);
+    assert.doesNotMatch(render(line), /<svg/);
+  }
+  const code = parseBlocks('```\n<!--fyn-ink:[]-->\n```');
+  assert.equal(code[0].type, 'code');
+  assert.equal(code[0].src, '<!--fyn-ink:[]-->');
+});
 
 test('中线块：左右内容和格式能往返保存', () => {
   const block = {
