@@ -1,8 +1,6 @@
 # 发布配置放在 main，源码取自最新正式版对应的 release-X.Y.Z 分支。
 # Actions 手动运行时默认只打包。也可以把更新说明提交到 main 的 .github/release.md，
 # 首行写 "# X.Y.Z"，提交标题写 "release: X.Y.Z"。版本号必须是下一个补丁版本。
-# 正文先用一两句话概括变化，再按功能分组列出要点（如「### 笔记编辑」）。
-# 正式发布时自动补齐版本标题、验证结果、安装说明、校验值和版本对比链接。
 name: Windows release
 on:
   workflow_dispatch:
@@ -12,7 +10,7 @@ on:
         type: boolean
         default: false
       notes:
-        description: '本次更新说明（正式发布时必填，请简述新增功能和修复的问题）'
+        description: '本次更新说明（正式发布时填写）'
         type: string
   push:
     branches: [main]
@@ -61,7 +59,7 @@ jobs:
             sed -i '1d' notes.md
             publish=true
           else
-            echo "图屿笔记 v$next 仅供测试，尚未正式发布。" > notes.md
+            echo "Preview build" > notes.md
           fi
           grep -q '[^[:space:]]' notes.md
           printf 'source=%s\nversion=%s\npublish=%s\n' "$sha" "$next" "$publish" >> "$GITHUB_OUTPUT"
@@ -148,6 +146,7 @@ jobs:
           exe="TuyuNotes-Setup-$VERSION.exe"
           test -s "out/$exe"
           hash=$(sha256sum "out/$exe" | cut -d' ' -f1)
+          printf '\n\nWindows x64 · SHA-256 `%s`\n' "$hash" >> out/notes.md
           files=(package.json package-lock.json CHANGELOG.md README.md src/js/app.js)
           for f in "${files[@]}"; do
             sed 's/\r$//' "out/$f" > "$f"
@@ -159,18 +158,6 @@ jobs:
           previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release-${previous#v}" --jq .object.sha)
           [[ "$current" == "$SOURCE" ]] || { echo "Source has changed. Rebuild first."; exit 1; }
-          # 安装信息仅用于发布页，更新日志保留原始正文。
-          {
-            printf '## 图屿笔记 %s\n\n' "$tag"
-            printf '%s' "$(cat out/notes.md)"
-            printf '\n\n### 验证\n\n'
-            printf '单元测试和离屏界面自检均已通过。\n\n'
-            printf '### Windows 安装\n\n'
-            printf '下载 `%s`，双击即可安装。适用于 64 位 Windows 10 / 11。\n\n' "$exe"
-            printf '建议升级前先备份笔记库。安装包未签名，Windows 可能会显示安全提示。\n\n'
-            printf 'SHA-256 `%s`\n\n' "$hash"
-            printf '[查看全部更改](https://github.com/%s/compare/%s...%s)\n' "$GITHUB_REPOSITORY" "$previous" "$tag"
-          } > out/release.md
           # A retry may find the same commit already pushed. Never move an existing tag.
           if [[ -n "$(git ls-remote origin "refs/tags/$tag")" ]]; then
             git fetch origin "refs/tags/$tag:refs/tags/$tag"
@@ -181,15 +168,15 @@ jobs:
             git push --atomic origin "HEAD:refs/heads/release-$VERSION" "refs/tags/$tag"
           fi
           marker="<!-- tuyu-run:$GITHUB_RUN_ID -->"
-          printf '\n%s\n' "$marker" >> out/release.md
+          printf '\n%s\n' "$marker" >> out/notes.md
           if gh release view "$tag" --json isDraft --jq .isDraft > draft.txt; then
             grep -qx true draft.txt
             [[ "$(gh release view "$tag" --json name --jq .name)" == "Tuyu Notes $tag" ]]
             gh release view "$tag" --json body --jq .body | grep -Fx "$marker" > /dev/null
-            gh release edit "$tag" --notes-file out/release.md
+            gh release edit "$tag" --notes-file out/notes.md
             gh release upload "$tag" "out/$exe" --clobber
           else
-            gh release create "$tag" --draft --verify-tag --title "Tuyu Notes $tag" --notes-file out/release.md "out/$exe"
+            gh release create "$tag" --draft --verify-tag --title "Tuyu Notes $tag" --notes-file out/notes.md "out/$exe"
           fi
           url=$(gh release view "$tag" --json apiUrl --jq .apiUrl)
           digest=$(gh api "$url" --jq '.assets | if length == 1 then .[0].digest else "" end')
