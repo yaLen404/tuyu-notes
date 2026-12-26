@@ -1,0 +1,27 @@
+name: Trim v1.0.22 release notes
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/trim-notes-v1-0-22.yml]
+permissions:
+  contents: write
+jobs:
+  edit:
+    if: github.repository == 'yaLen404/tuyu-notes' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Remove the final installation section only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint="repos/yaLen404/tuyu-notes/releases/498512971"
+          gh api "$endpoint" | jq -e '
+            select(.tag_name == "v1.0.22" and .draft == false and .updated_at == "2026-12-26T17:03:58Z")
+            | .body | select(endswith("</details>"))
+            | split("\n\n<details>\n<summary>Windows 安装与校验</summary>")
+            | select(length == 2 and (.[0] | endswith("- 换了新的应用图标")))
+            | {body: .[0]}' > edit.json
+          gh api --method PATCH "$endpoint" --input edit.json --silent
